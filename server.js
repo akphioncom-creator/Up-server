@@ -1,119 +1,62 @@
-// কার্ড যাচাই (লগইন ছাড়াই): কিউআর স্ক্যান করে পাওয়া কোড দিয়ে কার্ড আসল কিনা দেখা
-// গোপনীয়তার জন্য শুধু সীমিত তথ্য ফেরত যায় — এনআইডি আংশিক ঢাকা, ফোন নম্বর/বাবা-মায়ের নাম নেই
+// মূল সার্ভার ফাইল: চালু করতে  npm start
+require('dotenv').config();
+
 const express = require('express');
-const path = require('path');
-const rateLimit = require('express-rate-limit');
-const db = require('./db');
-const { UPLOAD_DIR } = require('./upload');
+const helmet = require('helmet');
+const cors = require('cors');
 
-const router = express.Router();
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+  console.error('ত্রুটি: .env ফাইলে কমপক্ষে ৩২ অক্ষরের JWT_SECRET দিন (.env.example দেখুন)।');
+  process.exit(1);
+}
 
-// একই আইপি থেকে বারবার কোড আন্দাজ করে খোঁজা ঠেকানো
-const verifyLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { valid: false, error: 'অনেকবার চেষ্টা হয়েছে, একটু পরে আবার চেষ্টা করুন।' },
-});
+const { router: authRouter, requireAuth } = require('./auth');
+const cardsRouter = require('./cards');
+const verifyRouter = require('./verify');
+const face = require('./face'); // মুখের ভেক্টর (Node.js এ, Python লাগে না)
 
-const photoLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 120,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'অনেকবার চেষ্টা হয়েছে, একটু পরে আবার চেষ্টা করুন।' },
-});
+const app = express();
 
-const isCode = (code) => typeof code === 'string' && /^\d{12,13}$/.test(code);
+// রেন্ডার বা ক্লাউড প্রক্সির পেছনে রেট লিমিট সঠিকভাবে কাজ করার জন্য ট্রাস্ট প্রক্সি সেট করা হলো
+app.set('trust proxy', 1);
 
-// এনআইডির শেষ ৩ ডিজিট ছাড়া বাকি সব ঢেকে দেওয়া
-const maskNid = (nid) => {
-  const value = String(nid || '').trim();
-  if (!value) return '***';
-  return value.length > 3 ? '*'.repeat(value.length - 3) + value.slice(-3) : '***';
-};
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
-// GET /api/verify/:code
-router.get('/:code', verifyLimiter, async (req, res) => {
-  try {
-    const { code } = req.params;
-    if (!isCode(code)) {
-      return res.status(400).json({ valid: false, error: 'কোড সঠিক নয়।' });
-    }
+// মোবাইল অ্যাপের জন্য CORS লাগে না; শুধু ওয়েব থেকে ডাকলে CORS_ORIGIN দিন
+const origins = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+if (origins.length) app.use(cors({ origin: origins }));
 
-    const result = await db.query(
-      `SELECT unique_code, name, nid, gender, ward, village, upazila, district, social_status, created_at, photo
-       FROM cards
-       WHERE unique_code = $1
-       LIMIT 1`,
-      [code]
-    );
+app.use(express.json({ limit: '1mb' }));
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ valid: false, error: 'এই কোডের কোনো কার্ড পাওয়া যায়নি।' });
-    }
+app.get('/api/health', (req, res) => res.json({ ok: true }));
 
-    const row = result.rows[0];
-    const showPhoto = process.env.VERIFY_SHOW_PHOTO === 'true' && Boolean(row.photo);
+app.use('/api/auth', authRouter);          // লগইন
+app.use('/api/verify', verifyRouter);      // কিউআর যাচাই (লগইন ছাড়া, সীমিত তথ্য)
+app.use('/api/cards', requireAuth, cardsRouter); // কার্ডের তথ্য, মুখের ভেক্টর ও প্রতিটি কার্ডের ইতিহাস (লগইন লাগবে)
 
-    return res.json({
-      valid: true,
-      card: {
-        uniqueCode: row.unique_code,
-        name: row.name,
-        nid: maskNid(row.nid),
-        gender: row.gender,
-        ward: row.ward,
-        village: row.village,
-        upazila: row.upazila,
-        district: row.district,
-        socialStatus: row.social_status,
-        createdAt: row.created_at,
-        photoUrl: showPhoto ? `/api/verify/${row.unique_code}/photo` : '',
-      },
-    });
-  } catch (err) {
-    console.error('verify error:', err);
-    return res.status(500).json({ valid: false, error: 'যাচাই করা যায়নি।' });
+app.use((req, res) => res.status(404).json({ error: 'এই ঠিকানা পাওয়া যায়নি।' }));
+
+// সব ত্রুটি এক জায়গায় (ছবি আপলোডের ত্রুটিসহ)
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'ছবি ৩ এমবির বেশি হওয়া যাবে না।' });
   }
-});
-
-// GET /api/verify/:code/photo — .env এ VERIFY_SHOW_PHOTO=true থাকলে তবেই কাজ করবে
-router.get('/:code/photo', photoLimiter, async (req, res) => {
-  try {
-    const { code } = req.params;
-    if (process.env.VERIFY_SHOW_PHOTO !== 'true' || !isCode(code)) {
-      return res.status(404).json({ error: 'পাওয়া যায়নি।' });
-    }
-
-    const result = await db.query(
-      'SELECT photo FROM cards WHERE unique_code = $1 LIMIT 1',
-      [code]
-    );
-
-    if (result.rows.length === 0 || !result.rows[0].photo) {
-      return res.status(404).json({ error: 'পাওয়া যায়নি।' });
-    }
-
-    const safeFileName = path.basename(String(result.rows[0].photo));
-    const resolvedUploadDir = path.resolve(UPLOAD_DIR);
-    const fullPath = path.resolve(resolvedUploadDir, safeFileName);
-
-    if (!fullPath.startsWith(resolvedUploadDir + path.sep)) {
-      return res.status(400).json({ error: 'অবৈধ ফাইল পাথ।' });
-    }
-
-    return res.sendFile(fullPath, (sendErr) => {
-      if (sendErr && !res.headersSent) {
-        console.error('sendFile error:', sendErr);
-        res.status(404).json({ error: 'ছবি পাওয়া যায়নি।' });
-      }
-    });
-  } catch (err) {
-    console.error('verify photo error:', err);
-    return res.status(500).json({ error: 'ছবি আনা যায়নি।' });
+  if (err && err.message === 'INVALID_IMAGE_TYPE') {
+    return res.status(415).json({ error: 'শুধু JPG, PNG বা WEBP ছবি দেওয়া যাবে।' });
   }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'JSON সঠিক নয়।' });
+  }
+  console.error(err);
+  res.status(500).json({ error: 'সার্ভারে একটি সমস্যা হয়েছে।' });
 });
 
-module.exports = router;
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`সার্ভার চালু আছে: http://localhost:${PORT}`);
+
+  // মুখের মডেল আগেভাগে লোড (সার্ভার চালুর পর, ব্যাকগ্রাউন্ডে); ব্যর্থ হলেও সার্ভার চলবে, প্রথম ছবির সময় আবার চেষ্টা হবে
+  face.warmUp()
+    .then(() => console.log('মুখের মডেল লোড হয়েছে।'))
+    .catch(() => console.warn('মুখের মডেল লোড করা যায়নি (npm install @vladmandic/face-api @tensorflow/tfjs-node চালিয়েছেন?)।'));
+});
