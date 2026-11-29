@@ -64,19 +64,29 @@ router.post('/login', loginLimiter, async (req, res) => {
   }
 });
 
-// ---------- অ্যাপের পাসওয়ার্ড অবস্থা দেখা ও লগইন ----------
-// settings টেবিলে key='app_password_hash' না থাকলে ধরে নেওয়া হবে প্রথমবার ব্যবহার হচ্ছে (পাসওয়ার্ড ছাড়াই ঢোকা যাবে)
-async function getAppPasswordHash() {
-  const r = await db.query("SELECT value FROM settings WHERE key = 'app_password_hash'");
-  return r.rows.length > 0 ? r.rows[0].value : null;
+// ---------- অ্যাপের পাসওয়ার্ড অবস্থা যাচাই ----------
+// শুধু ইউজার অ্যাপের ভেতর থেকে পাসওয়ার্ড সেট করলেই ('user_password_active' = 'true') পাসওয়ার্ড চালু হবে;
+// এর আগ পর্যন্ত প্রথমবার পাসওয়ার্ড ছাড়াই সরাসরি ঢোকা যাবে।
+async function getUserActivePasswordHash() {
+  const r = await db.query(
+    "SELECT key, value FROM settings WHERE key IN ('app_password_hash', 'user_password_active')"
+  );
+  const map = {};
+  for (const row of r.rows) {
+    map[row.key] = row.value;
+  }
+  if (map.user_password_active === 'true' && map.app_password_hash) {
+    return map.app_password_hash;
+  }
+  return null;
 }
 
 const APP_USER = { id: 0, username: 'app', role: 'operator' };
 
-// GET /api/auth/status — অ্যাপে পাসওয়ার্ড সেট করা আছে কিনা তা জানায়
+// GET /api/auth/status — অ্যাপে ইউজার কোনো পাসওয়ার্ড সেট করেছেন কিনা তা জানায়
 router.get('/status', async (req, res) => {
   try {
-    const storedHash = await getAppPasswordHash();
+    const storedHash = await getUserActivePasswordHash();
     res.json({ hasPassword: Boolean(storedHash) });
   } catch (err) {
     console.error('auth status error:', err);
@@ -88,9 +98,9 @@ router.get('/status', async (req, res) => {
 router.post('/app-login', appLoginLimiter, async (req, res) => {
   try {
     const { password } = req.body || {};
-    const storedHash = await getAppPasswordHash();
+    const storedHash = await getUserActivePasswordHash();
 
-    // প্রথমবার (কোনো পাসওয়ার্ড এখনো সেট করা হয়নি): পাসওয়ার্ড ছাড়াই টোকেন দেওয়া হবে
+    // প্রথমবার (ইউজার এখনো কোনো পাসওয়ার্ড সেট করেননি): পাসওয়ার্ড ছাড়াই টোকেন দেওয়া হবে
     if (!storedHash) {
       const token = jwt.sign(
         { sub: APP_USER.id, username: APP_USER.username, role: APP_USER.role },
@@ -100,7 +110,7 @@ router.post('/app-login', appLoginLimiter, async (req, res) => {
       return res.json({ token, user: APP_USER, firstTime: true });
     }
 
-    // পাসওয়ার্ড সেট করা থাকলে সঠিক পাসওয়ার্ড ছাড়া ঢোকা যাবে না
+    // ইউজার পাসওয়ার্ড সেট করে থাকলে সঠিক পাসওয়ার্ড ছাড়া ঢোকা যাবে না
     if (typeof password !== 'string' || !password || password === FIRST_TIME_SENTINEL) {
       return res.status(401).json({ error: 'পাসওয়ার্ড দিন।', passwordRequired: true });
     }
@@ -145,7 +155,7 @@ function requireAuth(req, res, next) {
 // POST /api/auth/verify-password  { "password": "..." }
 router.post('/verify-password', requireAuth, async (req, res) => {
   try {
-    const storedHash = await getAppPasswordHash();
+    const storedHash = await getUserActivePasswordHash();
 
     // এখনো কোনো পাসওয়ার্ড সেট না থাকলে সরাসরি অনুমতি দেবে
     if (!storedHash) {
@@ -177,9 +187,9 @@ router.post('/change-password', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
     }
 
-    const storedHash = await getAppPasswordHash();
+    const storedHash = await getUserActivePasswordHash();
 
-    // আগে থেকে পাসওয়ার্ড সেট করা থাকলে বর্তমান পাসওয়ার্ড মিলিয়ে নিতে হবে
+    // আগে থেকে ইউজার পাসওয়ার্ড সেট করে থাকলে বর্তমান পাসওয়ার্ড মিলিয়ে নিতে হবে
     if (storedHash) {
       if (typeof currentPassword !== 'string' || !currentPassword) {
         return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড দিন।' });
@@ -194,6 +204,9 @@ router.post('/change-password', requireAuth, async (req, res) => {
     await db.query(
       "INSERT INTO settings (key, value) VALUES ('app_password_hash', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
       [newHash]
+    );
+    await db.query(
+      "INSERT INTO settings (key, value) VALUES ('user_password_active', 'true') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
     );
 
     const token = jwt.sign(
