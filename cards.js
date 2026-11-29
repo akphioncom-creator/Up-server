@@ -9,7 +9,8 @@ const face = require('./face');
 
 const router = express.Router();
 const MARRIED = 'বিবাহিত';
-const DEFAULT_VECTOR_DIM = Number(face && face.DESCRIPTOR_DIM) || 128;
+const MIN_VECTOR_DIM = 32;
+const MAX_VECTOR_DIM = 2048;
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const toEnglishDigits = (text) =>
@@ -41,7 +42,7 @@ function normalizeFaceVector(rawVector) {
       return null;
     }
   }
-  if (!Array.isArray(vec) || vec.length !== DEFAULT_VECTOR_DIM) {
+  if (!Array.isArray(vec) || vec.length < MIN_VECTOR_DIM || vec.length > MAX_VECTOR_DIM) {
     return null;
   }
   const nums = vec.map((n) => Number(n));
@@ -62,7 +63,8 @@ function normalizeFaceVector(rawVector) {
 function vectorToBuffer(normalized) {
   if (!normalized) return null;
   if (face && typeof face.toBlob === 'function') {
-    return face.toBlob(normalized);
+    const blob = face.toBlob(normalized);
+    if (Buffer.isBuffer(blob) && blob.length > 0) return blob;
   }
   return Buffer.from(new Float32Array(normalized).buffer);
 }
@@ -70,12 +72,29 @@ function vectorToBuffer(normalized) {
 function bufferToVector(buf) {
   if (!buf) return null;
 
-  if (typeof buf === 'string' || Array.isArray(buf)) {
+  if (Array.isArray(buf)) {
     return normalizeFaceVector(buf);
   }
 
+  if (typeof buf === 'string') {
+    const trimmed = buf.trim();
+    if (!trimmed) return null;
+    const parsedJson = normalizeFaceVector(trimmed);
+    if (parsedJson) return parsedJson;
+
+    if (trimmed.startsWith('\\x') || trimmed.startsWith('0x')) {
+      const hexPart = trimmed.replace(/^(\\x|0x)/i, '');
+      if (hexPart.length % 2 === 0) {
+        const hexBuf = Buffer.from(hexPart, 'hex');
+        return bufferToVector(hexBuf);
+      }
+    }
+    return null;
+  }
+
   if (Buffer.isBuffer(buf)) {
-    if (buf.length > 0 && buf[0] === 91) {
+    if (buf.length === 0) return null;
+    if (buf[0] === 91) {
       const asText = buf.toString('utf8');
       const parsedJson = normalizeFaceVector(asText);
       if (parsedJson) return parsedJson;
@@ -84,7 +103,8 @@ function bufferToVector(buf) {
     let arr = null;
     if (face && typeof face.fromBlob === 'function') {
       arr = face.fromBlob(buf);
-    } else {
+    }
+    if (!Array.isArray(arr) || arr.length === 0) {
       const alignedBytes = Uint8Array.from(buf);
       const floatArr = new Float32Array(
         alignedBytes.buffer,
@@ -117,9 +137,10 @@ function compareVectors(a, b) {
 }
 
 function parseFaceVector(body) {
-  const normalized = normalizeFaceVector(body && body.faceVector);
+  const candidate = body && (body.faceVector !== undefined ? body.faceVector : body.vector);
+  const normalized = normalizeFaceVector(candidate);
   if (normalized) {
-    return vectorToBuffer(normalized);
+    return { normalized, buffer: vectorToBuffer(normalized) };
   }
   return null;
 }
@@ -154,6 +175,7 @@ function toCard(row) {
     district: row.district || '',
     photoUrl: row.photo ? `/api/cards/${row.unique_code}/photo` : '',
     hasFace: Boolean(roundedVec),
+    vectorLength: roundedVec ? roundedVec.length : 0,
     faceVector: roundedVec,
     scannedAt: row.scanned_at,
     createdAt: row.created_at,
@@ -242,7 +264,9 @@ router.post('/', upload.single('photo'), async (req, res) => {
       });
     }
 
-    let faceVectorBuffer = parseFaceVector(body);
+    let parsedVec = parseFaceVector(body);
+    let faceVectorBuffer = parsedVec ? parsedVec.buffer : null;
+
     if (!faceVectorBuffer && req.file && face && typeof face.extractFromFile === 'function') {
       try {
         const extracted = await face.extractFromFile(req.file.path);
@@ -296,7 +320,12 @@ router.post('/', upload.single('photo'), async (req, res) => {
       ]
     );
 
-    return res.status(201).json({ card: toCard(result.rows[0]) });
+    const card = toCard(result.rows[0]);
+    return res.status(201).json({
+      card,
+      hasFace: card.hasFace,
+      vectorLength: card.vectorLength,
+    });
   } catch (err) {
     removePhoto(photoName);
     if (err && err.code === '23505') {
@@ -315,22 +344,28 @@ router.post('/face-bind', async (req, res) => {
       req.body && (req.body.nidOrCode || req.body.nid || req.body.uniqueCode || req.body.code)
     );
     const cleanInput = toEnglishDigits(rawKey);
-    const faceVectorBuffer = parseFaceVector(req.body);
+    const parsedVec = parseFaceVector(req.body);
 
-    if (!cleanInput || !faceVectorBuffer) {
+    if (!cleanInput || !parsedVec) {
       return res.status(400).json({ error: 'সঠিক এনআইডি/কোড বা মুখের ভেক্টর পাওয়া যায়নি।' });
     }
 
     const updated = await db.query(
       'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE nid = $3 OR unique_code = $3 RETURNING *',
-      [faceVectorBuffer, new Date().toISOString(), cleanInput]
+      [parsedVec.buffer, new Date().toISOString(), cleanInput]
     );
 
     if (updated.rows.length === 0) {
       return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
     }
 
-    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+    const card = toCard(updated.rows[0]);
+    return res.json({
+      ok: true,
+      card,
+      hasFace: card.hasFace,
+      vectorLength: card.vectorLength,
+    });
   } catch (err) {
     console.error('POST /api/cards/face-bind error:', err);
     return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
@@ -340,21 +375,27 @@ router.post('/face-bind', async (req, res) => {
 router.put('/by-nid/:nid/face-vector', async (req, res) => {
   try {
     const cleanInput = toEnglishDigits(str(req.params.nid));
-    const faceVectorBuffer = parseFaceVector(req.body);
-    if (!cleanInput || !faceVectorBuffer) {
+    const parsedVec = parseFaceVector(req.body);
+    if (!cleanInput || !parsedVec) {
       return res.status(400).json({ error: 'সঠিক এনআইডি/কোড বা মুখের ভেক্টর পাওয়া যায়নি।' });
     }
 
     const updated = await db.query(
       'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE nid = $3 OR unique_code = $3 RETURNING *',
-      [faceVectorBuffer, new Date().toISOString(), cleanInput]
+      [parsedVec.buffer, new Date().toISOString(), cleanInput]
     );
 
     if (updated.rows.length === 0) {
       return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
     }
 
-    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+    const card = toCard(updated.rows[0]);
+    return res.json({
+      ok: true,
+      card,
+      hasFace: card.hasFace,
+      vectorLength: card.vectorLength,
+    });
   } catch (err) {
     console.error('PUT /api/cards/by-nid/:nid/face-vector error:', err);
     return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
@@ -364,21 +405,27 @@ router.put('/by-nid/:nid/face-vector', async (req, res) => {
 router.put('/:code/face-vector', async (req, res) => {
   try {
     const code = toEnglishDigits(str(req.params.code));
-    const faceVectorBuffer = parseFaceVector(req.body);
-    if (!code || !faceVectorBuffer) {
+    const parsedVec = parseFaceVector(req.body);
+    if (!code || !parsedVec) {
       return res.status(400).json({ error: 'সঠিক মুখের ভেক্টর পাওয়া যায়নি।' });
     }
 
     const updated = await db.query(
       'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE unique_code = $3 RETURNING *',
-      [faceVectorBuffer, new Date().toISOString(), code]
+      [parsedVec.buffer, new Date().toISOString(), code]
     );
 
     if (updated.rows.length === 0) {
       return res.status(404).json({ error: 'কার্ড পাওয়া যায়নি।' });
     }
 
-    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+    const card = toCard(updated.rows[0]);
+    return res.json({
+      ok: true,
+      card,
+      hasFace: card.hasFace,
+      vectorLength: card.vectorLength,
+    });
   } catch (err) {
     console.error('PUT /api/cards/:code/face-vector error:', err);
     return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
@@ -456,13 +503,13 @@ router.post('/face-search', upload.none(), async (req, res) => {
       });
     }
 
-    if (bestSimilarity < 55) {
+    if (bestSimilarity < 65) {
       return res.json({
         match: false,
         reason: 'low_confidence',
         similarityPercent: bestSimilarity,
         totalVectors: validDecodedCount,
-        message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ৫৫% মিল প্রয়োজন)।`,
+        message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ৬৫% মিল প্রয়োজন)।`,
       });
     }
 
