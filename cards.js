@@ -70,28 +70,36 @@ function vectorToBuffer(normalized) {
   return Buffer.from(new Float32Array(normalized).buffer);
 }
 
-// PostgreSQL BYTEA Buffer থেকে ফ্লোট অ্যারে ফেরত আনা
+// PostgreSQL BYTEA Buffer থেকে ফ্লোট অ্যারে ফেরত আনা (byteOffset alignment নিরাপদ রেখে)
 function bufferToVector(buf) {
   if (!buf) return null;
+  let arr = null;
   if (face && typeof face.fromBlob === 'function') {
-    return face.fromBlob(buf);
+    arr = face.fromBlob(buf);
+  } else {
+    const alignedBytes = Uint8Array.from(buf);
+    const floatArr = new Float32Array(alignedBytes.buffer, 0, Math.floor(alignedBytes.byteLength / 4));
+    arr = Array.from(floatArr);
   }
-  const floatArr = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
-  return Array.from(floatArr);
+  return normalizeFaceVector(arr);
 }
 
-// দুই ভেক্টরের মধ্যে Euclidean দূরত্ব হিসাব করা
-function calcVectorDistance(a, b) {
-  if (face && typeof face.distance === 'function') {
-    return face.distance(a, b);
+// দুই L2-নরমালাইজড ভেক্টরের মধ্যে মিলের শতাংশ (0% - 100%) ও Euclidean দূরত্ব হিসাব করা
+function compareVectors(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return { similarityPercent: 0, distance: Infinity };
   }
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return Infinity;
-  let sum = 0;
+  let dot = 0;
+  let sumSqDiff = 0;
   for (let i = 0; i < a.length; i += 1) {
+    dot += a[i] * b[i];
     const diff = a[i] - b[i];
-    sum += diff * diff;
+    sumSqDiff += diff * diff;
   }
-  return Math.sqrt(sum);
+  const clampedDot = Math.max(0, Math.min(1, dot));
+  const similarityPercent = Math.round(clampedDot * 1000) / 10;
+  const distance = Math.sqrt(sumSqDiff);
+  return { similarityPercent, distance };
 }
 
 // অ্যাপ থেকে পাঠানো ফেস ভেক্টর (JSON অ্যারে বা JSON স্ট্রিং) কে Buffer এ রূপান্তর
@@ -202,7 +210,6 @@ router.post('/', upload.single('photo'), async (req, res) => {
 
     let faceVectorBuffer = parseFaceVector(body);
 
-    // যদি অ্যাপ থেকে ভেক্টর না আসে কিন্তু ছবি আপলোড হয়ে থাকে এবং সার্ভারে ফেস মডেল চালু থাকে, তবে সার্ভার থেকেই ভেক্টর বের করবে
     if (!faceVectorBuffer && req.file && face && typeof face.extractFromFile === 'function') {
       try {
         const extracted = await face.extractFromFile(req.file.path);
@@ -223,7 +230,6 @@ router.post('/', upload.single('photo'), async (req, res) => {
       return res.status(400).json({ error: 'এনআইডি নম্বর দিন।' });
     }
 
-    // একই clientId আগে থেকেই সেভ হয়ে থাকলে ডুপ্লিকেট না বানিয়ে প্রয়োজনে ভেক্টর আপডেট করে আগেরটিই ফেরত দেওয়া
     if (clientId) {
       const clientRes = await db.query('SELECT * FROM cards WHERE client_id = $1 LIMIT 1', [clientId]);
       if (clientRes.rows.length > 0) {
@@ -240,7 +246,6 @@ router.post('/', upload.single('photo'), async (req, res) => {
       }
     }
 
-    // এনআইডি চেক
     const nidRes = await db.query('SELECT unique_code FROM cards WHERE nid = $1 LIMIT 1', [cleanNid]);
     if (nidRes.rows.length > 0) {
       removePhoto(photoName);
@@ -299,7 +304,32 @@ router.post('/', upload.single('photo'), async (req, res) => {
   }
 });
 
-// PUT /api/cards/:code/face-vector — এডিট করা ছবির ভেক্টর আলাদাভাবে সার্ভারে সেভ বা আপডেট করা
+// PUT /api/cards/by-nid/:nid/face-vector — এনআইডি অথবা কার্ড কোড দিয়ে বিদ্যমান কার্ডে মুখের ভেক্টর সেভ বা আপডেট করা
+router.put('/by-nid/:nid/face-vector', async (req, res) => {
+  try {
+    const cleanInput = toEnglishDigits(str(req.params.nid));
+    const faceVectorBuffer = parseFaceVector(req.body);
+    if (!cleanInput || !faceVectorBuffer) {
+      return res.status(400).json({ error: 'সঠিক এনআইডি/কোড বা মুখের ভেক্টর পাওয়া যায়নি।' });
+    }
+
+    const updated = await db.query(
+      'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE nid = $3 OR unique_code = $3 RETURNING *',
+      [faceVectorBuffer, new Date().toISOString(), cleanInput]
+    );
+
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
+    }
+
+    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+  } catch (err) {
+    console.error('PUT /api/cards/by-nid/:nid/face-vector error:', err);
+    return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
+  }
+});
+
+// PUT /api/cards/:code/face-vector — কার্ড কোড দিয়ে ভেক্টর আলাদাভাবে সেভ বা আপডেট করা
 router.put('/:code/face-vector', async (req, res) => {
   try {
     const code = toEnglishDigits(str(req.params.code));
@@ -364,7 +394,7 @@ router.post('/scans/reset', async (req, res) => {
   }
 });
 
-// POST /api/cards/face-search — অ্যাপ থেকে আসা ভেক্টর দিয়ে সার্চ ও ডিটেক্ট করা
+// POST /api/cards/face-search — অ্যাপ থেকে আসা ভেক্টর সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা
 router.post('/face-search', upload.none(), async (req, res) => {
   try {
     const incomingVector = normalizeFaceVector(req.body && req.body.faceVector);
@@ -378,15 +408,37 @@ router.post('/face-search', upload.none(), async (req, res) => {
     for (const row of rows) {
       const stored = bufferToVector(row.face_vector);
       if (!stored) continue;
-      const d = calcVectorDistance(incomingVector, stored);
-      if (best === null || d < best.distance) best = { distance: d, row };
+      const { similarityPercent, distance } = compareVectors(incomingVector, stored);
+      if (best === null || similarityPercent > best.similarityPercent) {
+        best = { similarityPercent, distance, row };
+      }
     }
 
-    const maxThreshold = Number(face && face.MATCH_DISTANCE) || 0.6;
-    if (!best || best.distance > maxThreshold) {
-      return res.json({ match: false, message: 'মিল পাওয়া যায়নি।' });
+    const bestSimilarity = best ? best.similarityPercent : 0;
+
+    // ৫০%-এর নিচে মিললে সরাসরি জানাবে যে এটি সার্ভারে নিবন্ধিত নয়
+    if (!best || bestSimilarity < 50) {
+      return res.json({
+        match: false,
+        reason: 'not_registered',
+        similarityPercent: bestSimilarity,
+        totalVectors: rows.length,
+        message: 'এটি সার্ভারে নিবন্ধিত নয়',
+      });
     }
 
+    // ৫০% থেকে ৫৪.৯% এর মধ্যে হলে (৫৫%-এর নিচে)
+    if (bestSimilarity < 55) {
+      return res.json({
+        match: false,
+        reason: 'low_confidence',
+        similarityPercent: bestSimilarity,
+        totalVectors: rows.length,
+        message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ৫৫% মিল প্রয়োজন)।`,
+      });
+    }
+
+    // ৫৫% বা তার বেশি মিলে গেলে সেটি গ্রহণ করা হবে
     const alreadyScanned = Boolean(best.row.scanned_at);
     if (!alreadyScanned) {
       const scannedAt = new Date().toISOString();
@@ -398,6 +450,8 @@ router.post('/face-search', upload.none(), async (req, res) => {
       match: true,
       status: alreadyScanned ? 'duplicate' : 'success',
       card: toCard(best.row),
+      similarityPercent: bestSimilarity,
+      totalVectors: rows.length,
       distance: best.distance,
     });
   } catch (err) {
