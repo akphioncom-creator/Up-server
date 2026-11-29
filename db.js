@@ -1,29 +1,29 @@
-// ডাটাবেস (Supabase PostgreSQL): ক্লাউড ডাটাবেজ কানেকশন ও টেবিল সেটআপ[span_60](start_span)[span_60](end_span)
-const { Pool } = require('pg');[span_61](start_span)[span_61](end_span)
+// ডাটাবেস (Supabase PostgreSQL): ক্লাউড ডাটাবেজ কানেকশন ও টেবিল সেটআপ
+const { Pool } = require('pg');
 
 if (!process.env.DATABASE_URL) {
   console.error(
     'CRITICAL ERROR: DATABASE_URL environment variable is not set! Please set DATABASE_URL in Render Environment settings.'
-  );[span_62](start_span)[span_62](end_span)
+  );
 }
 
-// রেন্ডারের Environment Variable থেকে DATABASE_URL নিয়ে কানেক্ট করবে[span_63](start_span)[span_63](end_span)
+// রেন্ডারের Environment Variable থেকে DATABASE_URL নিয়ে কানেক্ট করবে
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL
-    ? { rejectUnauthorized: false } // ক্লাউড ডাটাবেজের সিকিউর কানেকশনের জন্য অত্যন্ত জরুরি[span_64](start_span)[span_64](end_span)
+    ? { rejectUnauthorized: false } // ক্লাউড ডাটাবেজের সিকিউর কানেকশনের জন্য অত্যন্ত জরুরি
     : false,
   max: 10,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
-});[span_65](start_span)[span_65](end_span)
-
-// নিষ্ক্রিয় বা বিচ্ছিন্ন ক্লায়েন্টের কারণে আনহ্যান্ডেলড এরর থেকে সার্ভার ক্র্যাশ রোধ করবে[span_66](start_span)[span_66](end_span)
-pool.on('error', (err) => {
-  console.error('Unexpected error on idle PostgreSQL client:', err);[span_67](start_span)[span_67](end_span)
 });
 
-// ডাটাবেজ টেবিলগুলো ইনিশিয়ালাইজ করার ফাংশন[span_68](start_span)[span_68](end_span)
+// নিষ্ক্রিয় বা বিচ্ছিন্ন ক্লায়েন্টের কারণে আনহ্যান্ডেলড এরর থেকে সার্ভার ক্র্যাশ রোধ করবে
+pool.on('error', (err) => {
+  console.error('Unexpected error on idle PostgreSQL client:', err);
+});
+
+// ডাটাবেজ টেবিলগুলো ইনিশিয়ালাইজ করার ফাংশন
 async function initDatabase() {
   if (!process.env.DATABASE_URL) {
     throw new Error('DATABASE_URL environment variable is missing.');
@@ -76,24 +76,24 @@ async function initDatabase() {
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
-  `);[span_69](start_span)[span_69](end_span)
+  `);
 
-  // পুরোনো DB তে face_vector কলাম না থাকলে BYTEA হিসেবে যোগ করা (ALTER TABLE)[span_70](start_span)[span_70](end_span)
+  // পুরোনো DB তে face_vector কলাম না থাকলে BYTEA হিসেবে যোগ করা (ALTER TABLE)
   await pool.query(`
     ALTER TABLE cards ADD COLUMN IF NOT EXISTS face_vector BYTEA;
-  `);[span_71](start_span)[span_71](end_span)
+  `);
 
-  console.log('Supabase PostgreSQL database tables initialized successfully!');[span_72](start_span)[span_72](end_span)
+  console.log('Supabase PostgreSQL database tables initialized successfully!');
 }
 
 const ready = initDatabase().catch((err) => {
-  console.error('Error initializing database tables:', err);[span_73](start_span)[span_73](end_span)
+  console.error('Error initializing database tables:', err);
   throw err;
 });
 
-// মডিউল হিসেবে query, pool এবং ready এক্সপোর্ট করা হলো যাতে সব ফাইল থেকে সহজে ব্যবহার করা যায়[span_74](start_span)[span_74](end_span)
+// মডিউল হিসেবে query, pool এবং ready এক্সপোর্ট করা হলো যাতে সব ফাইল থেকে সহজে ব্যবহার করা যায়
 module.exports = {
   query: (text, params) => pool.query(text, params),
   pool,
   ready,
-};[span_75](start_span)[span_75](end_span)
+};
