@@ -1,4 +1,4 @@
-// লগইন ও টোকেন যাচাই (JWT) + অ্যাপের পাসওয়ার্ড-ভিত্তিক লগইন + পাসওয়ার্ড বদলানো
+// লগইন ও টোকেন যাচাই (JWT) + প্রথমবার পাসওয়ার্ড ছাড়া প্রবেশ + পাসওয়ার্ড সেট/বদলানো
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -6,6 +6,8 @@ const rateLimit = require('express-rate-limit');
 const db = require('./db');
 
 const router = express.Router();
+
+const FIRST_TIME_SENTINEL = '__FIRST_TIME_NO_PASSWORD__';
 
 // ডামি হ্যাশ: ইউজার না থাকলেও একই সময় লাগে, তাই কে আছে কে নেই তা সময় মেপে বোঝা যায় না
 const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 10);
@@ -21,7 +23,7 @@ const loginLimiter = rateLimit({
 // অ্যাপের জন্য হালকা লিমিট (পাসওয়ার্ড ব্রুটফোর্স ঠেকাতে)
 const appLoginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 30,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'অনেকবার চেষ্টা হয়েছে, একটু পরে আবার চেষ্টা করুন।' },
@@ -46,7 +48,6 @@ router.post('/login', loginLimiter, async (req, res) => {
       return res.status(400).json({ error: 'ইউজারনেম ও পাসওয়ার্ড দিন।' });
     }
 
-    // PostgreSQL: async/await + $1 প্লেসহোল্ডার
     const result = await db.query('SELECT * FROM users WHERE username = $1', [username.trim()]);
     const user = result.rows[0];
     const ok = bcrypt.compareSync(password, user ? user.password_hash : DUMMY_HASH);
@@ -63,42 +64,49 @@ router.post('/login', loginLimiter, async (req, res) => {
   }
 });
 
-// ---------- অ্যাপের জন্য শুধু পাসওয়ার্ড-ভিত্তিক লগইন ----------
-// অ্যাপ শুধু একটি পাসওয়ার্ড পাঠায়; সার্ভার সেই পাসওয়ার্ড মিলিয়ে টোকেন দেয়।
-// পাসওয়ার্ড কোথায় রাখা হয়: settings টেবিলে key='app_password_hash' এ bcrypt হ্যাশ।
-// প্রথমবার চালালে (কোনো হ্যাশ না থাকলে) APP_PASSWORD env থেকে হ্যাশ তৈরি করে সেভ করে।
-async function getOrInitAppPasswordHash() {
+// ---------- অ্যাপের পাসওয়ার্ড অবস্থা দেখা ও লগইন ----------
+// settings টেবিলে key='app_password_hash' না থাকলে ধরে নেওয়া হবে প্রথমবার ব্যবহার হচ্ছে (পাসওয়ার্ড ছাড়াই ঢোকা যাবে)
+async function getAppPasswordHash() {
   const r = await db.query("SELECT value FROM settings WHERE key = 'app_password_hash'");
-  if (r.rows.length > 0) return r.rows[0].value;
-
-  const initial = process.env.APP_PASSWORD;
-  if (!initial) return null;
-
-  const hash = bcrypt.hashSync(initial, 10);
-  await db.query(
-    "INSERT INTO settings (key, value) VALUES ('app_password_hash', $1) ON CONFLICT (key) DO NOTHING",
-    [hash]
-  );
-  const again = await db.query("SELECT value FROM settings WHERE key = 'app_password_hash'");
-  return again.rows[0] ? again.rows[0].value : null;
+  return r.rows.length > 0 ? r.rows[0].value : null;
 }
 
-// অ্যাপ লগইনে টোকেনে যে "user" বসবে — সাধারণত operator রোলের একটি ভার্চুয়াল ইউজার
-// (ডেটাবেজে operator ইউজার না থাকলে null থাকবে; requireAuth শুধু token যাচাই করে, DB লুকআপ করে না)
 const APP_USER = { id: 0, username: 'app', role: 'operator' };
+
+// GET /api/auth/status — অ্যাপে পাসওয়ার্ড সেট করা আছে কিনা তা জানায়
+router.get('/status', async (req, res) => {
+  try {
+    const storedHash = await getAppPasswordHash();
+    res.json({ hasPassword: Boolean(storedHash) });
+  } catch (err) {
+    console.error('auth status error:', err);
+    res.status(500).json({ error: 'সার্ভারের অবস্থা যাচাই করা যায়নি।' });
+  }
+});
 
 // POST /api/auth/app-login  { "password": "..." }
 router.post('/app-login', appLoginLimiter, async (req, res) => {
   try {
     const { password } = req.body || {};
-    if (typeof password !== 'string' || !password) {
-      return res.status(400).json({ error: 'পাসওয়ার্ড দিন।' });
+    const storedHash = await getAppPasswordHash();
+
+    // প্রথমবার (কোনো পাসওয়ার্ড এখনো সেট করা হয়নি): পাসওয়ার্ড ছাড়াই টোকেন দেওয়া হবে
+    if (!storedHash) {
+      const token = jwt.sign(
+        { sub: APP_USER.id, username: APP_USER.username, role: APP_USER.role },
+        process.env.JWT_SECRET,
+        { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+      );
+      return res.json({ token, user: APP_USER, firstTime: true });
     }
 
-    const storedHash = await getOrInitAppPasswordHash();
-    const ok = bcrypt.compareSync(password, storedHash || DUMMY_HASH);
+    // পাসওয়ার্ড সেট করা থাকলে সঠিক পাসওয়ার্ড ছাড়া ঢোকা যাবে না
+    if (typeof password !== 'string' || !password || password === FIRST_TIME_SENTINEL) {
+      return res.status(401).json({ error: 'পাসওয়ার্ড দিন।', passwordRequired: true });
+    }
 
-    if (!storedHash || !ok) {
+    const ok = bcrypt.compareSync(password, storedHash);
+    if (!ok) {
       return res.status(401).json({ error: 'পাসওয়ার্ড ভুল।' });
     }
 
@@ -107,7 +115,7 @@ router.post('/app-login', appLoginLimiter, async (req, res) => {
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
     );
-    res.json({ token, user: APP_USER });
+    res.json({ token, user: APP_USER, firstTime: false });
   } catch (err) {
     console.error('app-login error:', err);
     res.status(500).json({ error: 'লগইন করা যায়নি।' });
@@ -133,18 +141,24 @@ function requireAuth(req, res, next) {
   }
 }
 
-// ---------- বর্তমান পাসওয়ার্ড যাচাই (পাসওয়ার্ড বদলানোর আগে) ----------
+// ---------- বর্তমান পাসওয়ার্ড যাচাই (লক অপশন বা পাসওয়ার্ড বদলানোর আগে) ----------
 // POST /api/auth/verify-password  { "password": "..." }
 router.post('/verify-password', requireAuth, async (req, res) => {
   try {
+    const storedHash = await getAppPasswordHash();
+
+    // এখনো কোনো পাসওয়ার্ড সেট না থাকলে সরাসরি অনুমতি দেবে
+    if (!storedHash) {
+      return res.json({ ok: true, noPasswordSet: true });
+    }
+
     const { password } = req.body || {};
     if (typeof password !== 'string' || !password) {
       return res.status(400).json({ error: 'পাসওয়ার্ড দিন।' });
     }
 
-    const storedHash = await getOrInitAppPasswordHash();
-    const ok = bcrypt.compareSync(password, storedHash || DUMMY_HASH);
-    if (!storedHash || !ok) {
+    const ok = bcrypt.compareSync(password, storedHash);
+    if (!ok) {
       return res.status(401).json({ error: 'পাসওয়ার্ড ভুল।' });
     }
     res.json({ ok: true });
@@ -154,23 +168,26 @@ router.post('/verify-password', requireAuth, async (req, res) => {
   }
 });
 
-// ---------- পাসওয়ার্ড বদলানো ----------
+// ---------- পাসওয়ার্ড সেট করা বা বদলানো ----------
 // POST /api/auth/change-password  { "currentPassword": "...", "newPassword": "..." }
-// নতুন পাসওয়ার্ডের হ্যাশ settings টেবিলে সেভ হয়, এবং নতুন টোকেন ফেরত যায়।
 router.post('/change-password', requireAuth, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
-    if (typeof currentPassword !== 'string' || !currentPassword) {
-      return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড দিন।' });
-    }
     if (typeof newPassword !== 'string' || newPassword.length < 6) {
       return res.status(400).json({ error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
     }
 
-    const storedHash = await getOrInitAppPasswordHash();
-    const ok = bcrypt.compareSync(currentPassword, storedHash || DUMMY_HASH);
-    if (!storedHash || !ok) {
-      return res.status(401).json({ error: 'বর্তমান পাসওয়ার্ড ভুল।' });
+    const storedHash = await getAppPasswordHash();
+
+    // আগে থেকে পাসওয়ার্ড সেট করা থাকলে বর্তমান পাসওয়ার্ড মিলিয়ে নিতে হবে
+    if (storedHash) {
+      if (typeof currentPassword !== 'string' || !currentPassword) {
+        return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড দিন।' });
+      }
+      const ok = bcrypt.compareSync(currentPassword, storedHash);
+      if (!ok) {
+        return res.status(401).json({ error: 'বর্তমান পাসওয়ার্ড ভুল।' });
+      }
     }
 
     const newHash = bcrypt.hashSync(newPassword, 10);
@@ -179,7 +196,6 @@ router.post('/change-password', requireAuth, async (req, res) => {
       [newHash]
     );
 
-    // নতুন টোকেন (একই APP_USER দিয়ে) — অ্যাপ আগের টোকেন বদলে নেবে
     const token = jwt.sign(
       { sub: APP_USER.id, username: APP_USER.username, role: APP_USER.role },
       process.env.JWT_SECRET,
