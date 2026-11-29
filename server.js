@@ -1,9 +1,10 @@
-// মূল সার্ভার ফাইল: চালু করতে  npm start
+// মূল সার্ভার ফাইল: চালু করতে npm start
 require('dotenv').config();
 
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
+const db = require('./db');
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
   console.error('ত্রুটি: .env ফাইলে কমপক্ষে ৩২ অক্ষরের JWT_SECRET দিন (.env.example দেখুন)।');
@@ -26,7 +27,7 @@ app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 const origins = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
 if (origins.length) app.use(cors({ origin: origins }));
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
@@ -52,11 +53,16 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`সার্ভার চালু আছে: http://localhost:${PORT}`);
 
-  // মুখের মডেল আগেভাগে লোড (সার্ভার চালুর পর, ব্যাকগ্রাউন্ডে); ব্যর্থ হলেও সার্ভার চলবে, প্রথম ছবির সময় আবার চেষ্টা হবে
-  face.warmUp()
-    .then(() => console.log('মুখের মডেল লোড হয়েছে।'))
-    .catch(() => console.warn('মুখের মডেল লোড করা যায়নি (npm install @vladmandic/face-api @tensorflow/tfjs-node চালিয়েছেন?)।'));
+db.ready.then(() => {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`সার্ভার চালু আছে: http://localhost:${PORT}`);
+
+    // মুখের মডেল আগেভাগে লোড (সার্ভার চালুর পর, ব্যাকগ্রাউন্ডে); ফাংশন না থাকলে বা ব্যর্থ হলেও সার্ভার চলবে
+    if (face && typeof face.warmUp === 'function') {
+      face.warmUp()
+        .then(() => console.log('মুখের মডেল লোড হয়েছে।'))
+        .catch(() => console.warn('মুখের মডেল লোড করা যায়নি (npm install @vladmandic/face-api @tensorflow/tfjs-node চালিয়েছেন?)।'));
+    }
+  });
 });
