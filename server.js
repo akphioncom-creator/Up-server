@@ -58,7 +58,6 @@ function sanitizeAndNormalizeVector(raw) {
     try {
       arr = JSON.parse(trimmed);
     } catch (_) {
-      // PostgreSQL array string "{0.12,-0.34,...}" হলে পার্স করা
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         arr = trimmed.slice(1, -1).split(',').map((s) => Number(s.trim()));
       } else {
@@ -201,7 +200,7 @@ async function saveVectorByNidOrCode(nidOrCode, vector) {
   return result.rows && result.rows[0] ? result.rows[0] : null;
 }
 
-// রিকোয়েস্ট বডি থেকে ভেক্টর পড়া (যেকোনো ফিল্ড নামে এলেও ধরবে)
+// রিকোয়েস্ট বডি থেকে ভেক্টর পড়া
 function extractVectorFromBody(body) {
   if (!body) return null;
   const raw =
@@ -213,7 +212,7 @@ function extractVectorFromBody(body) {
   return sanitizeAndNormalizeVector(raw);
 }
 
-// হ্যান্ডলার ১: কার্ড কোড দিয়ে ভেক্টর সেভ করা
+// হ্যান্ডলার ১: কার্ড কোড দিয়ে ভেক্টর সেভ/আপডেট করা
 async function handleSaveVectorByCode(req, res) {
   try {
     const code = String(req.params.code || (req.body && req.body.uniqueCode) || '').trim();
@@ -232,6 +231,7 @@ async function handleSaveVectorByCode(req, res) {
     }
 
     const card = mapCardRowToClient(updatedRow);
+    console.log(`[FaceVector] কার্ড কোড ${code}-এ নতুন ভেক্টর আপডেট হয়েছে: [${vector.slice(0, 3).join(', ')}...]`);
     return res.json({
       ok: true,
       message: 'AI মুখের ভেক্টর সংরক্ষিত হয়েছে।',
@@ -245,7 +245,7 @@ async function handleSaveVectorByCode(req, res) {
   }
 }
 
-// হ্যান্ডলার ২: এনআইডি নম্বর অথবা কার্ড কোড দিয়ে পুরনো কার্ডে ভেক্টর যুক্ত করা
+// হ্যান্ডলার ২: এনআইডি নম্বর অথবা কার্ড কোড দিয়ে পুরনো কার্ডে ভেক্টর যুক্ত/আপডেট করা
 async function handleBindFaceVector(req, res) {
   try {
     const nidOrCode = String(
@@ -270,6 +270,7 @@ async function handleBindFaceVector(req, res) {
     }
 
     const card = mapCardRowToClient(updatedRow);
+    console.log(`[FaceVector] NID/Code ${nidOrCode}-এ নতুন ভেক্টর আপডেট হয়েছে: [${vector.slice(0, 3).join(', ')}...]`);
     return res.json({
       ok: true,
       message: 'AI মুখের ভেক্টর কার্ডের সাথে যুক্ত হয়েছে।',
@@ -312,6 +313,11 @@ async function handleSearchFaceVector(req, res) {
 
     const similarityPercent =
       bestSimilarity > 0 ? Math.min(100, Math.round(bestSimilarity * 100)) : 0;
+    const rawPercent = bestSimilarity > -1 ? Math.round(bestSimilarity * 100) : 0;
+
+    console.log(
+      `[FaceSearch] totalVectors=${validVectorCount}, bestCard=${bestRow ? bestRow.name : 'NONE'}, rawSim=${bestSimilarity.toFixed(4)} (${rawPercent}%)`
+    );
 
     // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
     if (!bestRow || similarityPercent < 55) {
@@ -320,6 +326,7 @@ async function handleSearchFaceVector(req, res) {
         match: false,
         status: 'notfound',
         similarityPercent,
+        rawSimilarityPercent: rawPercent,
         totalVectors: validVectorCount,
         card: null,
       });
@@ -333,6 +340,7 @@ async function handleSearchFaceVector(req, res) {
         match: true,
         status: 'duplicate',
         similarityPercent,
+        rawSimilarityPercent: rawPercent,
         totalVectors: validVectorCount,
         card: matchedCard,
       });
@@ -349,6 +357,7 @@ async function handleSearchFaceVector(req, res) {
       match: true,
       status: 'success',
       similarityPercent,
+      rawSimilarityPercent: rawPercent,
       totalVectors: validVectorCount,
       card: matchedCard,
     });
@@ -358,12 +367,16 @@ async function handleSearchFaceVector(req, res) {
   }
 }
 
-// মিডলওয়্যার: GET /api/cards-এ প্রতিটি কার্ডের সাথে faceVector যুক্ত করা এবং POST /api/cards-এ ভেক্টর সেভ করা
+// মিডলওয়্যার: GET /api/cards-এ প্রতিটি কার্ডের সাথে faceVector যুক্ত করা এবং POST/PUT/PATCH /api/cards-এ ভেক্টর সেভ করা
 function attachFaceVectorsMiddleware(req, res, next) {
   const isGetList = req.method === 'GET' && (req.path === '/' || req.path === '');
   const isCreateCard = req.method === 'POST' && (req.path === '/' || req.path === '');
+  const isUpdateCard =
+    (req.method === 'PUT' || req.method === 'PATCH') &&
+    req.path.length > 1 &&
+    Boolean(extractVectorFromBody(req.body));
 
-  if (!isGetList && !isCreateCard) {
+  if (!isGetList && !isCreateCard && !isUpdateCard) {
     return next();
   }
 
@@ -371,21 +384,24 @@ function attachFaceVectorsMiddleware(req, res, next) {
   res.json = (payload) => {
     (async () => {
       try {
-        // নতুন কার্ড তৈরির সময় পাঠানো faceVector ডাটাবেজে সংরক্ষণ ও রেসপন্সে যুক্ত করা
-        if (isCreateCard && payload && typeof payload === 'object') {
+        if ((isCreateCard || isUpdateCard) && payload && typeof payload === 'object') {
           const incomingVec = extractVectorFromBody(req.body);
           const targetCard = payload.card || (payload.uniqueCode ? payload : null);
-          const createdCode = targetCard && (targetCard.uniqueCode || targetCard.unique_code);
+          const pathCode = req.path.replace(/^\//, '').split('/')[0];
+          const createdCode =
+            (targetCard && (targetCard.uniqueCode || targetCard.unique_code)) ||
+            (isUpdateCard ? pathCode : null);
 
           if (incomingVec && createdCode) {
             await saveVectorByUniqueCode(String(createdCode), incomingVec);
-            targetCard.hasFace = true;
-            targetCard.faceVector = incomingVec;
+            if (targetCard) {
+              targetCard.hasFace = true;
+              targetCard.faceVector = incomingVec;
+            }
           }
           return originalJson(payload);
         }
 
-        // তালিকা (GET /api/cards) পাঠানোর সময় ডাটাবেজ থেকে সব ভেক্টর মিলিয়ে যুক্ত করা
         if (isGetList && payload && typeof payload === 'object') {
           const list = Array.isArray(payload)
             ? payload
@@ -455,7 +471,10 @@ app.post('/api/cards/face/bind', requireAuth, handleBindFaceVector);
 app.post('/api/cards/bind-face', requireAuth, handleBindFaceVector);
 app.post('/api/cards/:code/face', requireAuth, handleSaveVectorByCode);
 app.put('/api/cards/:code/face', requireAuth, handleSaveVectorByCode);
+app.patch('/api/cards/:code/face', requireAuth, handleSaveVectorByCode);
 app.post('/api/cards/:code/face-vector', requireAuth, handleSaveVectorByCode);
+app.put('/api/cards/:code/face-vector', requireAuth, handleSaveVectorByCode);
+app.patch('/api/cards/:code/face-vector', requireAuth, handleSaveVectorByCode);
 
 // কার্ডের মূল রাউটার (ভেক্টর অটো-সিঙ্ক মিডলওয়্যারসহ)
 app.use('/api/cards', requireAuth, attachFaceVectorsMiddleware, cardsRouter);
@@ -485,7 +504,6 @@ db.ready
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`সার্ভার চালু আছে: http://localhost:${PORT}`);
 
-      // অন-ডিভাইস MobileFaceNet ভেক্টর ব্যবহৃত হচ্ছে; ব্যাকগ্রাউন্ড মডেল লোড ঐচ্ছিক
       if (process.env.ENABLE_SERVER_FACE_MODEL === 'true' && face && typeof face.warmUp === 'function') {
         face.warmUp()
           .then(() => console.log('মুখের মডেল লোড হয়েছে।'))
