@@ -9,12 +9,13 @@ const face = require('./face');
 
 const router = express.Router();
 const MARRIED = 'বিবাহিত';
+const DEFAULT_VECTOR_DIM = Number(face && face.DESCRIPTOR_DIM) || 128;
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const toEnglishDigits = (text) =>
   String(text || '').replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
 
-// কার্ডের ইভেন্ট সংরক্ষণের টেবিল না থাকলে স্বয়ংক্রিয়ভাবে তৈরি করে নেবে
+// কার্ডের ইভেন্ট সংরক্ষণের টেবিল না থাকলে স্বয়ংক্রিয়ভাবে তৈরি করে নেবে
 let eventsTableReady = false;
 async function ensureCardEventsTable() {
   if (eventsTableReady) return;
@@ -30,6 +31,7 @@ async function ensureCardEventsTable() {
   eventsTableReady = true;
 }
 
+// ভেক্টরকে যাচাই ও L2-normalize করা
 function normalizeFaceVector(rawVector) {
   let vec = rawVector;
   if (typeof vec === 'string') {
@@ -41,21 +43,62 @@ function normalizeFaceVector(rawVector) {
       return null;
     }
   }
-  if (!Array.isArray(vec) || vec.length !== face.DESCRIPTOR_DIM) {
+  if (!Array.isArray(vec) || vec.length !== DEFAULT_VECTOR_DIM) {
     return null;
   }
   const nums = vec.map((n) => Number(n));
   if (nums.some((n) => !Number.isFinite(n))) {
     return null;
   }
-  return nums;
+
+  let sumSq = 0;
+  for (let i = 0; i < nums.length; i += 1) {
+    sumSq += nums[i] * nums[i];
+  }
+  const norm = Math.sqrt(sumSq);
+  if (norm === 0) return null;
+
+  return nums.map((n) => n / norm);
+}
+
+// ফ্লোট অ্যারে থেকে PostgreSQL BYTEA উপযোগী Buffer তৈরি
+function vectorToBuffer(normalized) {
+  if (!normalized) return null;
+  if (face && typeof face.toBlob === 'function') {
+    return face.toBlob(normalized);
+  }
+  return Buffer.from(new Float32Array(normalized).buffer);
+}
+
+// PostgreSQL BYTEA Buffer থেকে ফ্লোট অ্যারে ফেরত আনা
+function bufferToVector(buf) {
+  if (!buf) return null;
+  if (face && typeof face.fromBlob === 'function') {
+    return face.fromBlob(buf);
+  }
+  const floatArr = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
+  return Array.from(floatArr);
+}
+
+// দুই ভেক্টরের মধ্যে Euclidean দূরত্ব হিসাব করা
+function calcVectorDistance(a, b) {
+  if (face && typeof face.distance === 'function') {
+    return face.distance(a, b);
+  }
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return Infinity;
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const diff = a[i] - b[i];
+    sum += diff * diff;
+  }
+  return Math.sqrt(sum);
 }
 
 // অ্যাপ থেকে পাঠানো ফেস ভেক্টর (JSON অ্যারে বা JSON স্ট্রিং) কে Buffer এ রূপান্তর
 function parseFaceVector(body) {
   const normalized = normalizeFaceVector(body && body.faceVector);
   if (normalized) {
-    return face.toBlob(normalized);
+    return vectorToBuffer(normalized);
   }
   return null;
 }
@@ -92,7 +135,7 @@ function toCard(row) {
   };
 }
 
-// মোট ও স্ক্যান হওয়া কার্ডের হিসাব
+// মোট ও স্ক্যান হওয়া কার্ডের হিসাব
 async function getScanSummaryCounts() {
   const res = await db.query(`
     SELECT
@@ -147,7 +190,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/cards — নতুন কার্ড তৈরি
+// POST /api/cards — নতুন কার্ড তৈরি ও মুখের ভেক্টর সংরক্ষণ
 router.post('/', upload.single('photo'), async (req, res) => {
   const photoName = req.file ? req.file.filename : '';
   let body = req.body || {};
@@ -157,7 +200,21 @@ router.post('/', upload.single('photo'), async (req, res) => {
       body = typeof body.data === 'string' ? JSON.parse(body.data) : body.data;
     }
 
-    const faceVectorBuffer = parseFaceVector(body);
+    let faceVectorBuffer = parseFaceVector(body);
+
+    // যদি অ্যাপ থেকে ভেক্টর না আসে কিন্তু ছবি আপলোড হয়ে থাকে এবং সার্ভারে ফেস মডেল চালু থাকে, তবে সার্ভার থেকেই ভেক্টর বের করবে
+    if (!faceVectorBuffer && req.file && face && typeof face.extractFromFile === 'function') {
+      try {
+        const extracted = await face.extractFromFile(req.file.path);
+        const normalized = normalizeFaceVector(extracted);
+        if (normalized) {
+          faceVectorBuffer = vectorToBuffer(normalized);
+        }
+      } catch (extractErr) {
+        console.warn('Server-side face extraction skipped:', extractErr.message);
+      }
+    }
+
     const cleanNid = toEnglishDigits(str(body.nid));
     const clientId = str(body.clientId) || null;
 
@@ -166,12 +223,20 @@ router.post('/', upload.single('photo'), async (req, res) => {
       return res.status(400).json({ error: 'এনআইডি নম্বর দিন।' });
     }
 
-    // একই clientId আগে থেকেই সেভ হয়ে থাকলে ডুপ্লিকেট না বানিয়ে আগেরটিই ফেরত দেওয়া
+    // একই clientId আগে থেকেই সেভ হয়ে থাকলে ডুপ্লিকেট না বানিয়ে প্রয়োজনে ভেক্টর আপডেট করে আগেরটিই ফেরত দেওয়া
     if (clientId) {
       const clientRes = await db.query('SELECT * FROM cards WHERE client_id = $1 LIMIT 1', [clientId]);
       if (clientRes.rows.length > 0) {
         removePhoto(photoName);
-        return res.status(200).json({ card: toCard(clientRes.rows[0]), duplicate: true });
+        let existingRow = clientRes.rows[0];
+        if (faceVectorBuffer && !existingRow.face_vector) {
+          const upd = await db.query(
+            'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE id = $3 RETURNING *',
+            [faceVectorBuffer, new Date().toISOString(), existingRow.id]
+          );
+          if (upd.rows[0]) existingRow = upd.rows[0];
+        }
+        return res.status(200).json({ card: toCard(existingRow), duplicate: true });
       }
     }
 
@@ -234,6 +299,31 @@ router.post('/', upload.single('photo'), async (req, res) => {
   }
 });
 
+// PUT /api/cards/:code/face-vector — এডিট করা ছবির ভেক্টর আলাদাভাবে সার্ভারে সেভ বা আপডেট করা
+router.put('/:code/face-vector', async (req, res) => {
+  try {
+    const code = toEnglishDigits(str(req.params.code));
+    const faceVectorBuffer = parseFaceVector(req.body);
+    if (!code || !faceVectorBuffer) {
+      return res.status(400).json({ error: 'সঠিক মুখের ভেক্টর পাওয়া যায়নি।' });
+    }
+
+    const updated = await db.query(
+      'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE unique_code = $3 RETURNING *',
+      [faceVectorBuffer, new Date().toISOString(), code]
+    );
+
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ error: 'কার্ড পাওয়া যায়নি।' });
+    }
+
+    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+  } catch (err) {
+    console.error('PUT /api/cards/:code/face-vector error:', err);
+    return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
+  }
+});
+
 // GET /api/cards/check-nid/:nid — এনআইডি নম্বর সার্ভারে আগেই আছে কিনা দেখা
 router.get('/check-nid/:nid', async (req, res) => {
   try {
@@ -252,7 +342,7 @@ router.get('/check-nid/:nid', async (req, res) => {
   }
 });
 
-// GET /api/cards/scans/summary — মোট ও স্ক্যান হওয়া কার্ডের সংখ্যা
+// GET /api/cards/scans/summary — মোট ও স্ক্যান হওয়া কার্ডের সংখ্যা
 router.get('/scans/summary', async (req, res) => {
   try {
     const summary = await getScanSummaryCounts();
@@ -274,7 +364,7 @@ router.post('/scans/reset', async (req, res) => {
   }
 });
 
-// POST /api/cards/face-search — অ্যাপ থেকে আসা ভেক্টর দিয়ে সার্চ
+// POST /api/cards/face-search — অ্যাপ থেকে আসা ভেক্টর দিয়ে সার্চ ও ডিটেক্ট করা
 router.post('/face-search', upload.none(), async (req, res) => {
   try {
     const incomingVector = normalizeFaceVector(req.body && req.body.faceVector);
@@ -286,12 +376,14 @@ router.post('/face-search', upload.none(), async (req, res) => {
     let best = null;
 
     for (const row of rows) {
-      const stored = face.fromBlob(row.face_vector);
-      const d = face.distance(incomingVector, stored);
+      const stored = bufferToVector(row.face_vector);
+      if (!stored) continue;
+      const d = calcVectorDistance(incomingVector, stored);
       if (best === null || d < best.distance) best = { distance: d, row };
     }
 
-    if (!best || best.distance > face.MATCH_DISTANCE) {
+    const maxThreshold = Number(face && face.MATCH_DISTANCE) || 0.6;
+    if (!best || best.distance > maxThreshold) {
       return res.json({ match: false, message: 'মিল পাওয়া যায়নি।' });
     }
 
