@@ -70,18 +70,39 @@ function vectorToBuffer(normalized) {
   return Buffer.from(new Float32Array(normalized).buffer);
 }
 
-// PostgreSQL BYTEA Buffer থেকে ফ্লোট অ্যারে ফেরত আনা (byteOffset alignment নিরাপদ রেখে)
+// PostgreSQL BYTEA Buffer (অথবা JSONB/String) থেকে ফ্লোট অ্যারে ফেরত আনা
 function bufferToVector(buf) {
   if (!buf) return null;
-  let arr = null;
-  if (face && typeof face.fromBlob === 'function') {
-    arr = face.fromBlob(buf);
-  } else {
-    const alignedBytes = Uint8Array.from(buf);
-    const floatArr = new Float32Array(alignedBytes.buffer, 0, Math.floor(alignedBytes.byteLength / 4));
-    arr = Array.from(floatArr);
+
+  // যদি কলামে JSON স্ট্রিং বা অ্যারে থাকে তবে সেটিও সামলাবে
+  if (typeof buf === 'string' || Array.isArray(buf)) {
+    return normalizeFaceVector(buf);
   }
-  return normalizeFaceVector(arr);
+
+  if (Buffer.isBuffer(buf)) {
+    // যদি Buffer-এর ভেতর JSON টেক্সট ('[0.12,...]') থাকে তবে সেটিও পার্স করবে
+    if (buf.length > 0 && buf[0] === 91) {
+      const asText = buf.toString('utf8');
+      const parsedJson = normalizeFaceVector(asText);
+      if (parsedJson) return parsedJson;
+    }
+
+    let arr = null;
+    if (face && typeof face.fromBlob === 'function') {
+      arr = face.fromBlob(buf);
+    } else {
+      const alignedBytes = Uint8Array.from(buf);
+      const floatArr = new Float32Array(
+        alignedBytes.buffer,
+        0,
+        Math.floor(alignedBytes.byteLength / 4)
+      );
+      arr = Array.from(floatArr);
+    }
+    return normalizeFaceVector(arr);
+  }
+
+  return null;
 }
 
 // দুই L2-নরমালাইজড ভেক্টরের মধ্যে মিলের শতাংশ (0% - 100%) ও Euclidean দূরত্ব হিসাব করা
@@ -111,8 +132,13 @@ function parseFaceVector(body) {
   return null;
 }
 
-// ডাটাবেসের সারি থেকে অ্যাপের জন্য পূর্ণাঙ্গ কার্ড অবজেক্ট তৈরি
+// ডাটাবেসের সারি থেকে অ্যাপের জন্য পূর্ণাঙ্গ কার্ড অবজেক্ট তৈরি (১২৮-মাত্রার faceVector সহ)
 function toCard(row) {
+  const decodedVec = bufferToVector(row.face_vector);
+  const roundedVec = decodedVec
+    ? decodedVec.map((n) => Number(n.toFixed(6)))
+    : null;
+
   return {
     id: row.client_id || String(row.id),
     uniqueCode: row.unique_code,
@@ -136,7 +162,8 @@ function toCard(row) {
     upazila: row.upazila || '',
     district: row.district || '',
     photoUrl: row.photo ? `/api/cards/${row.unique_code}/photo` : '',
-    hasFace: Boolean(row.face_vector),
+    hasFace: Boolean(roundedVec),
+    faceVector: roundedVec,
     scannedAt: row.scanned_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -157,7 +184,7 @@ async function getScanSummaryCounts() {
   };
 }
 
-// GET /api/cards — সকল কার্ডের তালিকা (পাতা ধরে ও সার্চসহ)
+// GET /api/cards — সকল কার্ডের তালিকা (পাতা ধরে ও সার্চসহ, ভেক্টরসহ)
 router.get('/', async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -304,6 +331,36 @@ router.post('/', upload.single('photo'), async (req, res) => {
   }
 });
 
+// POST /api/cards/face-bind — এনআইডি অথবা কার্ড কোড দিয়ে বিদ্যমান কার্ডে মুখের ভেক্টর সেভ বা আপডেট করা
+router.post('/face-bind', async (req, res) => {
+  try {
+    const rawKey = str(
+      req.body && (req.body.nidOrCode || req.body.nid || req.body.uniqueCode || req.body.code)
+    );
+    const cleanInput = toEnglishDigits(rawKey);
+    const faceVectorBuffer = parseFaceVector(req.body);
+
+    if (!cleanInput || !faceVectorBuffer) {
+      return res.status(400).json({ error: 'সঠিক এনআইডি/কোড বা মুখের ভেক্টর পাওয়া যায়নি।' });
+    }
+
+    const updated = await db.query(
+      'UPDATE cards SET face_vector = $1, updated_at = $2 WHERE nid = $3 OR unique_code = $3 RETURNING *',
+      [faceVectorBuffer, new Date().toISOString(), cleanInput]
+    );
+
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
+    }
+
+    console.log(`[cards.js] face-bind সফল: nidOrCode=${cleanInput}, name=${updated.rows[0].name}`);
+    return res.json({ ok: true, card: toCard(updated.rows[0]) });
+  } catch (err) {
+    console.error('POST /api/cards/face-bind error:', err);
+    return res.status(500).json({ error: 'ভেক্টর সংরক্ষণ করা যায়নি।' });
+  }
+});
+
 // PUT /api/cards/by-nid/:nid/face-vector — এনআইডি অথবা কার্ড কোড দিয়ে বিদ্যমান কার্ডে মুখের ভেক্টর সেভ বা আপডেট করা
 router.put('/by-nid/:nid/face-vector', async (req, res) => {
   try {
@@ -347,6 +404,7 @@ router.put('/:code/face-vector', async (req, res) => {
       return res.status(404).json({ error: 'কার্ড পাওয়া যায়নি।' });
     }
 
+    console.log(`[cards.js] face-vector আপডেট সফল: code=${code}, name=${updated.rows[0].name}`);
     return res.json({ ok: true, card: toCard(updated.rows[0]) });
   } catch (err) {
     console.error('PUT /api/cards/:code/face-vector error:', err);
@@ -404,10 +462,13 @@ router.post('/face-search', upload.none(), async (req, res) => {
 
     const rows = (await db.query('SELECT * FROM cards WHERE face_vector IS NOT NULL')).rows;
     let best = null;
+    let validDecodedCount = 0;
 
     for (const row of rows) {
       const stored = bufferToVector(row.face_vector);
       if (!stored) continue;
+      validDecodedCount += 1;
+
       const { similarityPercent, distance } = compareVectors(incomingVector, stored);
       if (best === null || similarityPercent > best.similarityPercent) {
         best = { similarityPercent, distance, row };
@@ -415,6 +476,9 @@ router.post('/face-search', upload.none(), async (req, res) => {
     }
 
     const bestSimilarity = best ? best.similarityPercent : 0;
+    console.log(
+      `[cards.js] face-search: totalRows=${rows.length}, decoded=${validDecodedCount}, bestName=${best ? best.row.name : 'NONE'}, similarity=${bestSimilarity}%`
+    );
 
     // ৫০%-এর নিচে মিললে সরাসরি জানাবে যে এটি সার্ভারে নিবন্ধিত নয়
     if (!best || bestSimilarity < 50) {
@@ -422,7 +486,7 @@ router.post('/face-search', upload.none(), async (req, res) => {
         match: false,
         reason: 'not_registered',
         similarityPercent: bestSimilarity,
-        totalVectors: rows.length,
+        totalVectors: validDecodedCount,
         message: 'এটি সার্ভারে নিবন্ধিত নয়',
       });
     }
@@ -433,7 +497,7 @@ router.post('/face-search', upload.none(), async (req, res) => {
         match: false,
         reason: 'low_confidence',
         similarityPercent: bestSimilarity,
-        totalVectors: rows.length,
+        totalVectors: validDecodedCount,
         message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ৫৫% মিল প্রয়োজন)।`,
       });
     }
@@ -451,7 +515,7 @@ router.post('/face-search', upload.none(), async (req, res) => {
       status: alreadyScanned ? 'duplicate' : 'success',
       card: toCard(best.row),
       similarityPercent: bestSimilarity,
-      totalVectors: rows.length,
+      totalVectors: validDecodedCount,
       distance: best.distance,
     });
   } catch (err) {
