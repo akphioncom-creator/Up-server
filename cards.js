@@ -4,7 +4,6 @@ const path = require('path');
 const fs = require('fs');
 const db = require('./db');
 const { upload, removePhoto, UPLOAD_DIR } = require('./upload');
-const { requireRole } = require('./auth');
 const face = require('./face');
 
 const router = express.Router();
@@ -22,12 +21,14 @@ let supportTablesReady = false;
 let cachedRoundNumber = null;
 
 // ইন-মেমোরি ফেস ভেক্টর ক্যাশ (একসাথে ৫০+ ইউজারের চাপ সামলানোর জন্য)
-// Map<number, { id: number, uniqueCode: string, vector: Float32Array }>
 const faceVectorCache = new Map();
 let vectorCacheLoadedAt = 0;
 let vectorCacheLoadPromise = null;
 
 async function ensureSupportTables() {
+  if (db.ready) {
+    await db.ready;
+  }
   if (supportTablesReady) return;
   await db.query(`
     CREATE TABLE IF NOT EXISTS card_events (
@@ -163,7 +164,6 @@ function bufferToVector(buf) {
   return null;
 }
 
-// ক্যাশে একটি কার্ডের ভেক্টর যুক্ত বা আপডেট করা
 function upsertVectorInCache(rowId, uniqueCode, normalizedVector) {
   const id = Number(rowId);
   if (!Number.isFinite(id) || id <= 0 || !normalizedVector) return;
@@ -174,7 +174,6 @@ function upsertVectorInCache(rowId, uniqueCode, normalizedVector) {
   });
 }
 
-// ক্যাশ থেকে ডিলিট হওয়া কার্ড সরিয়ে ফেলা
 function removeVectorFromCacheByCode(uniqueCode) {
   const target = String(uniqueCode || '').trim();
   if (!target) return;
@@ -186,7 +185,6 @@ function removeVectorFromCacheByCode(uniqueCode) {
   }
 }
 
-// ডাটাবেজ থেকে সব ফেস ভেক্টর একবার লোড করে ইন-মেমোরি ক্যাশ তৈরি করা (Concurrent-safe)
 async function ensureFaceVectorCache(forceRefresh = false) {
   const now = Date.now();
   if (
@@ -232,7 +230,6 @@ async function ensureFaceVectorCache(forceRefresh = false) {
   await vectorCacheLoadPromise;
 }
 
-// দ্রুত কোসাইন সিমিলারিটি ও দূরত্ব গণনা (Float32Array অপ্টিমাইজড)
 function compareVectorsFast(a, b) {
   if (!a || !b || a.length !== b.length) {
     return { similarityPercent: 0, distance: Infinity };
@@ -322,6 +319,75 @@ async function getScanSummaryCounts() {
     unscanned: Math.max(0, total - scanned),
     currentRound,
   };
+}
+
+// রিসেট হ্যান্ডলার: আগের দফার স্ক্যানকৃত সব তথ্য সার্ভারে সংরক্ষণ করে সব কার্ড আবার স্বাভাবিক (unscanned) করা
+async function handleResetAllScans(req, res) {
+  try {
+    await ensureSupportTables();
+    const currentRound = await getCurrentScanRound();
+
+    const [scannedRes, totalRes] = await Promise.all([
+      db.query(`
+        SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at
+        FROM cards
+        WHERE scanned_at IS NOT NULL
+        ORDER BY scanned_at ASC
+      `),
+      db.query(`SELECT COUNT(*)::int AS total FROM cards`),
+    ]);
+
+    const scannedRows = scannedRes.rows;
+    const totalCards = totalRes.rows[0] ? totalRes.rows[0].total : 0;
+    const scannedCount = scannedRows.length;
+    const unscannedCount = Math.max(0, totalCards - scannedCount);
+
+    const archivedItems = scannedRows.map((r) => ({
+      uniqueCode: r.unique_code,
+      nid: r.nid,
+      name: r.name,
+      phone: r.phone,
+      areaType: r.area_type || '',
+      areaName: r.area_name || '',
+      ward: r.ward || '',
+      scannedAt: r.scanned_at,
+    }));
+
+    const resetAt = new Date().toISOString();
+
+    const archiveRes = await db.query(
+      `INSERT INTO scan_rounds (round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       RETURNING id, round_number, total_cards, scanned_count, unscanned_count, reset_at`,
+      [currentRound, totalCards, scannedCount, unscannedCount, JSON.stringify(archivedItems), resetAt]
+    );
+
+    const result = await db.query(
+      'UPDATE cards SET scanned_at = NULL, updated_at = $1 WHERE scanned_at IS NOT NULL',
+      [resetAt]
+    );
+
+    const nextRound = currentRound + 1;
+    await db.query(
+      `INSERT INTO settings (key, value)
+       VALUES ('current_scan_round', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [String(nextRound)]
+    );
+    cachedRoundNumber = nextRound;
+
+    const summary = await getScanSummaryCounts();
+
+    return res.json({
+      ok: true,
+      cleared: result.rowCount || 0,
+      archivedRound: archiveRes.rows[0],
+      summary,
+    });
+  } catch (err) {
+    console.error('Reset all scans error:', err);
+    return res.status(500).json({ error: 'সার্ভারে রিস্টার্ট করা যায়নি।' });
+  }
 }
 
 // GET /api/cards — তালিকা আনা (scanStatus = 'all' | 'scanned' | 'unscanned' ফিল্টারসহ)
@@ -716,74 +782,9 @@ router.get('/scans/rounds', async (req, res) => {
   }
 });
 
-// নতুন দফা শুরু (রিসেট): আগের দফার স্ক্যানকৃত সব তথ্য সার্ভারে সংরক্ষণ করে সব কার্ড আবার স্বাভাবিক (unscanned) করা
-router.post('/scans/reset', async (req, res) => {
-  try {
-    await ensureSupportTables();
-    const currentRound = await getCurrentScanRound();
-
-    const [scannedRes, totalRes] = await Promise.all([
-      db.query(`
-        SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at
-        FROM cards
-        WHERE scanned_at IS NOT NULL
-        ORDER BY scanned_at ASC
-      `),
-      db.query(`SELECT COUNT(*)::int AS total FROM cards`),
-    ]);
-
-    const scannedRows = scannedRes.rows;
-    const totalCards = totalRes.rows[0] ? totalRes.rows[0].total : 0;
-    const scannedCount = scannedRows.length;
-    const unscannedCount = Math.max(0, totalCards - scannedCount);
-
-    const archivedItems = scannedRows.map((r) => ({
-      uniqueCode: r.unique_code,
-      nid: r.nid,
-      name: r.name,
-      phone: r.phone,
-      areaType: r.area_type || '',
-      areaName: r.area_name || '',
-      ward: r.ward || '',
-      scannedAt: r.scanned_at,
-    }));
-
-    const resetAt = new Date().toISOString();
-
-    const archiveRes = await db.query(
-      `INSERT INTO scan_rounds (round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-       RETURNING id, round_number, total_cards, scanned_count, unscanned_count, reset_at`,
-      [currentRound, totalCards, scannedCount, unscannedCount, JSON.stringify(archivedItems), resetAt]
-    );
-
-    const result = await db.query(
-      'UPDATE cards SET scanned_at = NULL, updated_at = $1 WHERE scanned_at IS NOT NULL',
-      [resetAt]
-    );
-
-    const nextRound = currentRound + 1;
-    await db.query(
-      `INSERT INTO settings (key, value)
-       VALUES ('current_scan_round', $1)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-      [String(nextRound)]
-    );
-    cachedRoundNumber = nextRound;
-
-    const summary = await getScanSummaryCounts();
-
-    return res.json({
-      ok: true,
-      cleared: result.rowCount || 0,
-      archivedRound: archiveRes.rows[0],
-      summary,
-    });
-  } catch (err) {
-    console.error('POST /api/cards/scans/reset error:', err);
-    return res.status(500).json({ error: 'রিস্টার্ট করা যায়নি।' });
-  }
-});
+// নতুন দফা শুরু (রিসেট): অ্যাপ বা অ্যাডমিন যেকোনো বৈধ লগইন থেকে রিস্টার্ট করলে সার্ভারে সব কার্ড স্বাভাবিক হবে
+router.post('/scans/reset', handleResetAllScans);
+router.put('/scans/reset', handleResetAllScans);
 
 // ইন-মেমোরি ভেক্টর ক্যাশ + অ্যাটমিক ডুপ্লিকেট লক দিয়ে দ্রুত ফেস ভেরিফিকেশন
 router.post('/face-search', upload.none(), async (req, res) => {
@@ -836,7 +837,6 @@ router.post('/face-search', upload.none(), async (req, res) => {
     await ensureSupportTables();
     const scannedAt = new Date().toISOString();
 
-    // অ্যাটমিক স্ক্যান লক: একসাথে ৫০ জন স্ক্যান করলেও একই ব্যক্তি দুইবার success হবে না
     const atomicClaim = await db.query(
       `UPDATE cards
        SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
@@ -863,7 +863,6 @@ router.post('/face-search', upload.none(), async (req, res) => {
       });
     }
 
-    // আগেই স্ক্যান হয়ে থাকলে কার্ডের বর্তমান তথ্য নিয়ে duplicate দেখানো
     const existingRes = await db.query('SELECT * FROM cards WHERE id = $1 LIMIT 1', [best.id]);
     if (existingRes.rows.length === 0) {
       faceVectorCache.delete(best.id);
@@ -950,7 +949,6 @@ router.post('/:code/events', async (req, res) => {
   }
 });
 
-// অ্যাটমিক স্ক্যান লকসহ QR কোড যাচাই
 router.post('/:code/scan', async (req, res) => {
   try {
     await ensureSupportTables();
@@ -962,7 +960,6 @@ router.post('/:code/scan', async (req, res) => {
 
     const scannedAt = new Date().toISOString();
 
-    // একসাথে একাধিক ফোন একই কার্ড স্ক্যান করলে কেবল প্রথমটিই scanned_at বসাতে পারবে
     const atomicClaim = await db.query(
       `UPDATE cards
        SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
@@ -984,7 +981,6 @@ router.post('/:code/scan', async (req, res) => {
       });
     }
 
-    // আপডেট না হলে কার্ডটি আগেই স্ক্যান হয়েছে অথবা ডাটাবেজে নেই
     const result = await db.query('SELECT * FROM cards WHERE unique_code = $1 LIMIT 1', [code]);
     const summary = await getScanSummaryCounts();
 
