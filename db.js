@@ -58,6 +58,7 @@ async function initDatabase() {
       area_type      TEXT NOT NULL DEFAULT '',
       area_name      TEXT NOT NULL DEFAULT '',
       scanned_at     TIMESTAMPTZ,
+      scan_count     INTEGER NOT NULL DEFAULT 0,
       ward           TEXT NOT NULL,
       village        TEXT NOT NULL,
       upazila        TEXT NOT NULL,
@@ -69,18 +70,48 @@ async function initDatabase() {
       created_by     INTEGER REFERENCES users(id)
     );
 
-    CREATE INDEX IF NOT EXISTS idx_cards_name  ON cards(name);
-    CREATE INDEX IF NOT EXISTS idx_cards_phone ON cards(phone);
+    CREATE INDEX IF NOT EXISTS idx_cards_name       ON cards(name);
+    CREATE INDEX IF NOT EXISTS idx_cards_phone      ON cards(phone);
+    CREATE INDEX IF NOT EXISTS idx_cards_scanned_at ON cards(scanned_at);
 
     CREATE TABLE IF NOT EXISTS settings (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS scan_rounds (
+      id              SERIAL PRIMARY KEY,
+      round_number    INTEGER NOT NULL,
+      total_cards     INTEGER NOT NULL DEFAULT 0,
+      scanned_count   INTEGER NOT NULL DEFAULT 0,
+      unscanned_count INTEGER NOT NULL DEFAULT 0,
+      scanned_items   JSONB NOT NULL DEFAULT '[]'::jsonb,
+      reset_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_scan_rounds_round ON scan_rounds(round_number DESC);
+
+    CREATE TABLE IF NOT EXISTS card_events (
+      id         SERIAL PRIMARY KEY,
+      card_code  TEXT NOT NULL,
+      action     TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_card_events_code ON card_events(card_code);
   `);
 
-  // পুরোনো DB তে face_vector কলাম না থাকলে BYTEA হিসেবে যোগ করা (ALTER TABLE)
+  // পুরোনো DB তে নতুন কলাম না থাকলে নিরাপদে যোগ করা (ALTER TABLE)
   await pool.query(`
     ALTER TABLE cards ADD COLUMN IF NOT EXISTS face_vector BYTEA;
+    ALTER TABLE cards ADD COLUMN IF NOT EXISTS scan_count INTEGER NOT NULL DEFAULT 0;
+  `);
+
+  // বর্তমান স্ক্যান দফা (Round) সেটিংসে নিশ্চিত করা
+  await pool.query(`
+    INSERT INTO settings (key, value)
+    VALUES ('current_scan_round', '1')
+    ON CONFLICT (key) DO NOTHING;
   `);
 
   console.log('Supabase PostgreSQL database tables initialized successfully!');
