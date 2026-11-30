@@ -12,12 +12,21 @@ const MARRIED = 'বিবাহিত';
 const MIN_VECTOR_DIM = 32;
 const MAX_VECTOR_DIM = 2048;
 const FACE_MATCH_THRESHOLD = 55; // ৫৫% বা তার বেশি মিললে ভেরিফাই সফল হবে
+const VECTOR_CACHE_TTL_MS = 5 * 60 * 1000; // ৫ মিনিট পরপর ব্যাকগ্রাউন্ডে ক্যাশ রিফ্রেশ হবে
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const toEnglishDigits = (text) =>
   String(text || '').replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
 
 let supportTablesReady = false;
+let cachedRoundNumber = null;
+
+// ইন-মেমোরি ফেস ভেক্টর ক্যাশ (একসাথে ৫০+ ইউজারের চাপ সামলানোর জন্য)
+// Map<number, { id: number, uniqueCode: string, vector: Float32Array }>
+const faceVectorCache = new Map();
+let vectorCacheLoadedAt = 0;
+let vectorCacheLoadPromise = null;
+
 async function ensureSupportTables() {
   if (supportTablesReady) return;
   await db.query(`
@@ -48,10 +57,14 @@ async function ensureSupportTables() {
 }
 
 async function getCurrentScanRound() {
+  if (Number.isFinite(cachedRoundNumber) && cachedRoundNumber > 0) {
+    return cachedRoundNumber;
+  }
   await ensureSupportTables();
   const res = await db.query(`SELECT value FROM settings WHERE key = 'current_scan_round' LIMIT 1`);
   const parsed = res.rows[0] ? parseInt(res.rows[0].value, 10) : 1;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  cachedRoundNumber = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return cachedRoundNumber;
 }
 
 function normalizeFaceVector(rawVector) {
@@ -65,22 +78,31 @@ function normalizeFaceVector(rawVector) {
       return null;
     }
   }
-  if (!Array.isArray(vec) || vec.length < MIN_VECTOR_DIM || vec.length > MAX_VECTOR_DIM) {
+  if (!Array.isArray(vec) && !(vec instanceof Float32Array)) {
     return null;
   }
-  const nums = vec.map((n) => Number(n));
-  if (nums.some((n) => !Number.isFinite(n))) {
+  if (vec.length < MIN_VECTOR_DIM || vec.length > MAX_VECTOR_DIM) {
     return null;
   }
 
+  const len = vec.length;
+  const nums = new Array(len);
   let sumSq = 0;
-  for (let i = 0; i < nums.length; i += 1) {
-    sumSq += nums[i] * nums[i];
+
+  for (let i = 0; i < len; i += 1) {
+    const n = Number(vec[i]);
+    if (!Number.isFinite(n)) return null;
+    nums[i] = n;
+    sumSq += n * n;
   }
+
   const norm = Math.sqrt(sumSq);
   if (norm === 0) return null;
 
-  return nums.map((n) => n / norm);
+  for (let i = 0; i < len; i += 1) {
+    nums[i] /= norm;
+  }
+  return nums;
 }
 
 function vectorToBuffer(normalized) {
@@ -95,7 +117,7 @@ function vectorToBuffer(normalized) {
 function bufferToVector(buf) {
   if (!buf) return null;
 
-  if (Array.isArray(buf)) {
+  if (Array.isArray(buf) || buf instanceof Float32Array) {
     return normalizeFaceVector(buf);
   }
 
@@ -127,14 +149,13 @@ function bufferToVector(buf) {
     if (face && typeof face.fromBlob === 'function') {
       arr = face.fromBlob(buf);
     }
-    if (!Array.isArray(arr) || arr.length === 0) {
+    if ((!Array.isArray(arr) && !(arr instanceof Float32Array)) || arr.length === 0) {
       const alignedBytes = Uint8Array.from(buf);
-      const floatArr = new Float32Array(
+      arr = new Float32Array(
         alignedBytes.buffer,
         0,
         Math.floor(alignedBytes.byteLength / 4)
       );
-      arr = Array.from(floatArr);
     }
     return normalizeFaceVector(arr);
   }
@@ -142,15 +163,88 @@ function bufferToVector(buf) {
   return null;
 }
 
-function compareVectors(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+// ক্যাশে একটি কার্ডের ভেক্টর যুক্ত বা আপডেট করা
+function upsertVectorInCache(rowId, uniqueCode, normalizedVector) {
+  const id = Number(rowId);
+  if (!Number.isFinite(id) || id <= 0 || !normalizedVector) return;
+  faceVectorCache.set(id, {
+    id,
+    uniqueCode: String(uniqueCode || ''),
+    vector: Float32Array.from(normalizedVector),
+  });
+}
+
+// ক্যাশ থেকে ডিলিট হওয়া কার্ড সরিয়ে ফেলা
+function removeVectorFromCacheByCode(uniqueCode) {
+  const target = String(uniqueCode || '').trim();
+  if (!target) return;
+  for (const [id, entry] of faceVectorCache.entries()) {
+    if (entry.uniqueCode === target) {
+      faceVectorCache.delete(id);
+      break;
+    }
+  }
+}
+
+// ডাটাবেজ থেকে সব ফেস ভেক্টর একবার লোড করে ইন-মেমোরি ক্যাশ তৈরি করা (Concurrent-safe)
+async function ensureFaceVectorCache(forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    vectorCacheLoadedAt > 0 &&
+    now - vectorCacheLoadedAt < VECTOR_CACHE_TTL_MS
+  ) {
+    return;
+  }
+
+  if (vectorCacheLoadPromise) {
+    await vectorCacheLoadPromise;
+    return;
+  }
+
+  vectorCacheLoadPromise = (async () => {
+    try {
+      const res = await db.query(
+        'SELECT id, unique_code, face_vector FROM cards WHERE face_vector IS NOT NULL'
+      );
+      const nextMap = new Map();
+      for (let i = 0; i < res.rows.length; i += 1) {
+        const row = res.rows[i];
+        const decoded = bufferToVector(row.face_vector);
+        if (!decoded) continue;
+        const id = Number(row.id);
+        nextMap.set(id, {
+          id,
+          uniqueCode: String(row.unique_code || ''),
+          vector: Float32Array.from(decoded),
+        });
+      }
+      faceVectorCache.clear();
+      for (const [k, v] of nextMap.entries()) {
+        faceVectorCache.set(k, v);
+      }
+      vectorCacheLoadedAt = Date.now();
+    } finally {
+      vectorCacheLoadPromise = null;
+    }
+  })();
+
+  await vectorCacheLoadPromise;
+}
+
+// দ্রুত কোসাইন সিমিলারিটি ও দূরত্ব গণনা (Float32Array অপ্টিমাইজড)
+function compareVectorsFast(a, b) {
+  if (!a || !b || a.length !== b.length) {
     return { similarityPercent: 0, distance: Infinity };
   }
   let dot = 0;
   let sumSqDiff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    dot += a[i] * b[i];
-    const diff = a[i] - b[i];
+  const len = a.length;
+  for (let i = 0; i < len; i += 1) {
+    const va = a[i];
+    const vb = b[i];
+    dot += va * vb;
+    const diff = va - vb;
     sumSqDiff += diff * diff;
   }
   const clampedDot = Math.max(0, Math.min(1, dot));
@@ -211,13 +305,15 @@ function toCard(row) {
 }
 
 async function getScanSummaryCounts() {
-  const currentRound = await getCurrentScanRound();
-  const res = await db.query(`
-    SELECT
-      COUNT(*)::int AS total,
-      COUNT(scanned_at)::int AS scanned
-    FROM cards
-  `);
+  const [currentRound, res] = await Promise.all([
+    getCurrentScanRound(),
+    db.query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(scanned_at)::int AS scanned
+      FROM cards
+    `),
+  ]);
   const total = res.rows[0] ? res.rows[0].total : 0;
   const scanned = res.rows[0] ? res.rows[0].scanned : 0;
   return {
@@ -245,7 +341,9 @@ router.get('/', async (req, res) => {
       params.push(`%${digitQ}%`, `%${rawQ}%`);
       const idx1 = params.length - 1;
       const idx2 = params.length;
-      conditions.push(`(nid ILIKE $${idx1} OR unique_code ILIKE $${idx1} OR phone ILIKE $${idx1} OR name ILIKE $${idx2})`);
+      conditions.push(
+        `(nid ILIKE $${idx1} OR unique_code ILIKE $${idx1} OR phone ILIKE $${idx1} OR name ILIKE $${idx2})`
+      );
     }
 
     if (scanStatus === 'scanned') {
@@ -256,19 +354,20 @@ router.get('/', async (req, res) => {
 
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const countRes = await db.query(`SELECT COUNT(*)::int AS total FROM cards ${whereSql}`, params);
-    const total = countRes.rows[0] ? countRes.rows[0].total : 0;
-
     const listParams = [...params, limit, offset];
     const limitIdx = params.length + 1;
     const offsetIdx = params.length + 2;
 
-    const listRes = await db.query(
-      `SELECT * FROM cards ${whereSql} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
-      listParams
-    );
+    const [countRes, listRes, summary] = await Promise.all([
+      db.query(`SELECT COUNT(*)::int AS total FROM cards ${whereSql}`, params),
+      db.query(
+        `SELECT * FROM cards ${whereSql} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        listParams
+      ),
+      getScanSummaryCounts(),
+    ]);
 
-    const summary = await getScanSummaryCounts();
+    const total = countRes.rows[0] ? countRes.rows[0].total : 0;
 
     return res.json({
       items: listRes.rows.map(toCard),
@@ -310,7 +409,8 @@ router.post('/', upload.single('photo'), async (req, res) => {
       });
     }
 
-    let parsedVec = parseFaceVector(body);
+    const parsedVec = parseFaceVector(body);
+    let normalizedVec = parsedVec ? parsedVec.normalized : null;
     let faceVectorBuffer = parsedVec ? parsedVec.buffer : null;
 
     if (!faceVectorBuffer && req.file && face && typeof face.extractFromFile === 'function') {
@@ -318,6 +418,7 @@ router.post('/', upload.single('photo'), async (req, res) => {
         const extracted = await face.extractFromFile(req.file.path);
         const normalized = normalizeFaceVector(extracted);
         if (normalized) {
+          normalizedVec = normalized;
           faceVectorBuffer = vectorToBuffer(normalized);
         }
       } catch (extractErr) {
@@ -328,7 +429,8 @@ router.post('/', upload.single('photo'), async (req, res) => {
     const code = String(crypto.randomInt(100000000000, 1000000000000));
     const now = str(body.createdAt) || new Date().toISOString();
     const updatedNow = new Date().toISOString();
-    const createdBy = req.user && Number.isInteger(req.user.id) && req.user.id > 0 ? req.user.id : null;
+    const createdBy =
+      req.user && Number.isInteger(req.user.id) && req.user.id > 0 ? req.user.id : null;
 
     const result = await db.query(
       `INSERT INTO cards (
@@ -349,7 +451,9 @@ router.post('/', upload.single('photo'), async (req, res) => {
         str(body.ageText),
         str(body.gender),
         str(body.maritalStatus),
-        str(body.maritalStatus) === MARRIED ? toEnglishDigits(str(body.spouseNid)) : str(body.spouseNid),
+        str(body.maritalStatus) === MARRIED
+          ? toEnglishDigits(str(body.spouseNid))
+          : str(body.spouseNid),
         str(body.occupation),
         str(body.socialStatus),
         str(body.areaType),
@@ -366,7 +470,12 @@ router.post('/', upload.single('photo'), async (req, res) => {
       ]
     );
 
-    const card = toCard(result.rows[0]);
+    const insertedRow = result.rows[0];
+    if (normalizedVec) {
+      upsertVectorInCache(insertedRow.id, insertedRow.unique_code, normalizedVec);
+    }
+
+    const card = toCard(insertedRow);
     return res.status(201).json({
       card,
       hasFace: card.hasFace,
@@ -405,7 +514,10 @@ router.post('/face-bind', async (req, res) => {
       return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
     }
 
-    const card = toCard(updated.rows[0]);
+    const updatedRow = updated.rows[0];
+    upsertVectorInCache(updatedRow.id, updatedRow.unique_code, parsedVec.normalized);
+
+    const card = toCard(updatedRow);
     return res.json({
       ok: true,
       card,
@@ -435,7 +547,10 @@ router.put('/by-nid/:nid/face-vector', async (req, res) => {
       return res.status(404).json({ error: 'এই এনআইডি বা কার্ড কোডে কোনো নিবন্ধিত কার্ড পাওয়া যায়নি।' });
     }
 
-    const card = toCard(updated.rows[0]);
+    const updatedRow = updated.rows[0];
+    upsertVectorInCache(updatedRow.id, updatedRow.unique_code, parsedVec.normalized);
+
+    const card = toCard(updatedRow);
     return res.json({
       ok: true,
       card,
@@ -465,7 +580,10 @@ router.put('/:code/face-vector', async (req, res) => {
       return res.status(404).json({ error: 'কার্ড পাওয়া যায়নি।' });
     }
 
-    const card = toCard(updated.rows[0]);
+    const updatedRow = updated.rows[0];
+    upsertVectorInCache(updatedRow.id, updatedRow.unique_code, parsedVec.normalized);
+
+    const card = toCard(updatedRow);
     return res.json({
       ok: true,
       card,
@@ -509,19 +627,21 @@ router.get('/scans/summary', async (req, res) => {
 // কোন কার্ডগুলো স্ক্যান করা হয়েছে এবং কোনগুলো এখনো স্ক্যান করা হয়নি তার পূর্ণ তালিকা সার্ভার থেকে আনা
 router.get('/scans/lists', async (req, res) => {
   try {
-    const summary = await getScanSummaryCounts();
-    const scannedRes = await db.query(`
-      SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at, scan_count
-      FROM cards
-      WHERE scanned_at IS NOT NULL
-      ORDER BY scanned_at DESC
-    `);
-    const unscannedRes = await db.query(`
-      SELECT unique_code, nid, name, phone, area_type, area_name, ward, created_at, scan_count
-      FROM cards
-      WHERE scanned_at IS NULL
-      ORDER BY created_at DESC, id DESC
-    `);
+    const [summary, scannedRes, unscannedRes] = await Promise.all([
+      getScanSummaryCounts(),
+      db.query(`
+        SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at, scan_count
+        FROM cards
+        WHERE scanned_at IS NOT NULL
+        ORDER BY scanned_at DESC
+      `),
+      db.query(`
+        SELECT unique_code, nid, name, phone, area_type, area_name, ward, created_at, scan_count
+        FROM cards
+        WHERE scanned_at IS NULL
+        ORDER BY created_at DESC, id DESC
+      `),
+    ]);
 
     const scanned = scannedRes.rows.map((r) => ({
       uniqueCode: r.unique_code,
@@ -565,13 +685,15 @@ router.get('/scans/lists', async (req, res) => {
 router.get('/scans/rounds', async (req, res) => {
   try {
     await ensureSupportTables();
-    const currentRound = await getCurrentScanRound();
-    const result = await db.query(`
-      SELECT id, round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at
-      FROM scan_rounds
-      ORDER BY round_number DESC, id DESC
-      LIMIT 50
-    `);
+    const [currentRound, result] = await Promise.all([
+      getCurrentScanRound(),
+      db.query(`
+        SELECT id, round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at
+        FROM scan_rounds
+        ORDER BY round_number DESC, id DESC
+        LIMIT 50
+      `),
+    ]);
 
     const rounds = result.rows.map((r) => ({
       id: r.id,
@@ -600,17 +722,17 @@ router.post('/scans/reset', async (req, res) => {
     await ensureSupportTables();
     const currentRound = await getCurrentScanRound();
 
-    // রিসেট করার আগে বর্তমানে স্ক্যানকৃত সব কার্ডের তথ্য সংগ্রহ করা
-    const scannedRows = (
-      await db.query(`
+    const [scannedRes, totalRes] = await Promise.all([
+      db.query(`
         SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at
         FROM cards
         WHERE scanned_at IS NOT NULL
         ORDER BY scanned_at ASC
-      `)
-    ).rows;
+      `),
+      db.query(`SELECT COUNT(*)::int AS total FROM cards`),
+    ]);
 
-    const totalRes = await db.query(`SELECT COUNT(*)::int AS total FROM cards`);
+    const scannedRows = scannedRes.rows;
     const totalCards = totalRes.rows[0] ? totalRes.rows[0].total : 0;
     const scannedCount = scannedRows.length;
     const unscannedCount = Math.max(0, totalCards - scannedCount);
@@ -628,7 +750,6 @@ router.post('/scans/reset', async (req, res) => {
 
     const resetAt = new Date().toISOString();
 
-    // ১. আগের দফার তথ্য স্থায়ীভাবে scan_rounds টেবিলে সংরক্ষণ করা
     const archiveRes = await db.query(
       `INSERT INTO scan_rounds (round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at)
        VALUES ($1, $2, $3, $4, $5::jsonb, $6)
@@ -636,13 +757,11 @@ router.post('/scans/reset', async (req, res) => {
       [currentRound, totalCards, scannedCount, unscannedCount, JSON.stringify(archivedItems), resetAt]
     );
 
-    // ২. সব কার্ডকে আবার স্বাভাবিক (unscanned) অবস্থায় ফিরিয়ে আনা
     const result = await db.query(
       'UPDATE cards SET scanned_at = NULL, updated_at = $1 WHERE scanned_at IS NOT NULL',
       [resetAt]
     );
 
-    // ৩. দফা নম্বর ১ বাড়িয়ে সেটিংসে সেভ করা
     const nextRound = currentRound + 1;
     await db.query(
       `INSERT INTO settings (key, value)
@@ -650,6 +769,7 @@ router.post('/scans/reset', async (req, res) => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
       [String(nextRound)]
     );
+    cachedRoundNumber = nextRound;
 
     const summary = await getScanSummaryCounts();
 
@@ -665,25 +785,29 @@ router.post('/scans/reset', async (req, res) => {
   }
 });
 
+// ইন-মেমোরি ভেক্টর ক্যাশ + অ্যাটমিক ডুপ্লিকেট লক দিয়ে দ্রুত ফেস ভেরিফিকেশন
 router.post('/face-search', upload.none(), async (req, res) => {
   try {
-    const incomingVector = normalizeFaceVector(req.body && req.body.faceVector);
-    if (!incomingVector) {
+    const incomingNormalized = normalizeFaceVector(req.body && req.body.faceVector);
+    if (!incomingNormalized) {
       return res.status(400).json({ error: 'ভেক্টর সঠিক নয়।' });
     }
+    const incomingFloat = Float32Array.from(incomingNormalized);
 
-    const rows = (await db.query('SELECT * FROM cards WHERE face_vector IS NOT NULL')).rows;
+    await ensureFaceVectorCache(false);
+
     let best = null;
-    let validDecodedCount = 0;
+    const totalVectors = faceVectorCache.size;
 
-    for (const row of rows) {
-      const stored = bufferToVector(row.face_vector);
-      if (!stored) continue;
-      validDecodedCount += 1;
-
-      const { similarityPercent, distance } = compareVectors(incomingVector, stored);
+    for (const entry of faceVectorCache.values()) {
+      const { similarityPercent, distance } = compareVectorsFast(incomingFloat, entry.vector);
       if (best === null || similarityPercent > best.similarityPercent) {
-        best = { similarityPercent, distance, row };
+        best = {
+          similarityPercent,
+          distance,
+          id: entry.id,
+          uniqueCode: entry.uniqueCode,
+        };
       }
     }
 
@@ -694,7 +818,7 @@ router.post('/face-search', upload.none(), async (req, res) => {
         match: false,
         reason: 'not_registered',
         similarityPercent: bestSimilarity,
-        totalVectors: validDecodedCount,
+        totalVectors,
         message: 'এটি সার্ভারে নিবন্ধিত নয়',
       });
     }
@@ -704,38 +828,62 @@ router.post('/face-search', upload.none(), async (req, res) => {
         match: false,
         reason: 'low_confidence',
         similarityPercent: bestSimilarity,
-        totalVectors: validDecodedCount,
+        totalVectors,
         message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ${FACE_MATCH_THRESHOLD}% মিল প্রয়োজন)।`,
       });
     }
 
-    const alreadyScanned = Boolean(best.row.scanned_at);
-    if (!alreadyScanned) {
-      await ensureSupportTables();
-      const scannedAt = new Date().toISOString();
-      const updated = await db.query(
-        `UPDATE cards
-         SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
-         WHERE id = $2
-         RETURNING *`,
-        [scannedAt, best.row.id]
-      );
-      best.row = updated.rows[0] || { ...best.row, scanned_at: scannedAt };
+    await ensureSupportTables();
+    const scannedAt = new Date().toISOString();
+
+    // অ্যাটমিক স্ক্যান লক: একসাথে ৫০ জন স্ক্যান করলেও একই ব্যক্তি দুইবার success হবে না
+    const atomicClaim = await db.query(
+      `UPDATE cards
+       SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
+       WHERE id = $2 AND scanned_at IS NULL
+       RETURNING *`,
+      [scannedAt, best.id]
+    );
+
+    if (atomicClaim.rows.length > 0) {
+      const claimedRow = atomicClaim.rows[0];
       await db.query(
         'INSERT INTO card_events (card_code, action) VALUES ($1, $2)',
-        [best.row.unique_code, 'face_scanned']
+        [claimedRow.unique_code, 'face_scanned']
       );
+      const summary = await getScanSummaryCounts();
+      return res.json({
+        match: true,
+        status: 'success',
+        card: toCard(claimedRow),
+        summary,
+        similarityPercent: bestSimilarity,
+        totalVectors,
+        distance: best.distance,
+      });
+    }
+
+    // আগেই স্ক্যান হয়ে থাকলে কার্ডের বর্তমান তথ্য নিয়ে duplicate দেখানো
+    const existingRes = await db.query('SELECT * FROM cards WHERE id = $1 LIMIT 1', [best.id]);
+    if (existingRes.rows.length === 0) {
+      faceVectorCache.delete(best.id);
+      return res.json({
+        match: false,
+        reason: 'not_registered',
+        similarityPercent: 0,
+        totalVectors: faceVectorCache.size,
+        message: 'এটি সার্ভারে নিবন্ধিত নয়',
+      });
     }
 
     const summary = await getScanSummaryCounts();
-
     return res.json({
       match: true,
-      status: alreadyScanned ? 'duplicate' : 'success',
-      card: toCard(best.row),
+      status: 'duplicate',
+      card: toCard(existingRes.rows[0]),
       summary,
       similarityPercent: bestSimilarity,
-      totalVectors: validDecodedCount,
+      totalVectors,
       distance: best.distance,
     });
   } catch (err) {
@@ -802,44 +950,51 @@ router.post('/:code/events', async (req, res) => {
   }
 });
 
+// অ্যাটমিক স্ক্যান লকসহ QR কোড যাচাই
 router.post('/:code/scan', async (req, res) => {
   try {
     await ensureSupportTables();
     const code = toEnglishDigits(str(req.params.code));
-    const result = await db.query('SELECT * FROM cards WHERE unique_code = $1 LIMIT 1', [code]);
-
-    if (result.rows.length === 0) {
+    if (!code) {
       const summary = await getScanSummaryCounts();
       return res.json({ status: 'notfound', summary });
     }
 
-    const row = result.rows[0];
-    if (row.scanned_at) {
+    const scannedAt = new Date().toISOString();
+
+    // একসাথে একাধিক ফোন একই কার্ড স্ক্যান করলে কেবল প্রথমটিই scanned_at বসাতে পারবে
+    const atomicClaim = await db.query(
+      `UPDATE cards
+       SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
+       WHERE unique_code = $2 AND scanned_at IS NULL
+       RETURNING *`,
+      [scannedAt, code]
+    );
+
+    if (atomicClaim.rows.length > 0) {
+      await db.query(
+        'INSERT INTO card_events (card_code, action) VALUES ($1, $2)',
+        [code, 'qr_scanned']
+      );
       const summary = await getScanSummaryCounts();
       return res.json({
-        status: 'duplicate',
-        card: toCard(row),
+        status: 'success',
+        card: toCard(atomicClaim.rows[0]),
         summary,
       });
     }
 
-    const scannedAt = new Date().toISOString();
-    const updated = await db.query(
-      `UPDATE cards
-       SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
-       WHERE id = $2
-       RETURNING *`,
-      [scannedAt, row.id]
-    );
-    await db.query(
-      'INSERT INTO card_events (card_code, action) VALUES ($1, $2)',
-      [code, 'qr_scanned']
-    );
+    // আপডেট না হলে কার্ডটি আগেই স্ক্যান হয়েছে অথবা ডাটাবেজে নেই
+    const result = await db.query('SELECT * FROM cards WHERE unique_code = $1 LIMIT 1', [code]);
     const summary = await getScanSummaryCounts();
 
+    if (result.rows.length === 0) {
+      return res.json({ status: 'notfound', summary });
+    }
+
     return res.json({
-      status: 'success',
-      card: toCard(updated.rows[0]),
+      status: 'duplicate',
+      card: toCard(result.rows[0]),
       summary,
     });
   } catch (err) {
@@ -869,6 +1024,7 @@ router.delete('/:code', async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'কার্ড পাওয়া যায়নি।' });
     }
+    removeVectorFromCacheByCode(code);
     if (result.rows[0].photo) {
       removePhoto(result.rows[0].photo);
     }
