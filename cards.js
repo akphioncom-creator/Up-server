@@ -11,14 +11,15 @@ const router = express.Router();
 const MARRIED = 'বিবাহিত';
 const MIN_VECTOR_DIM = 32;
 const MAX_VECTOR_DIM = 2048;
+const FACE_MATCH_THRESHOLD = 55; // ৫৫% বা তার বেশি মিললে ভেরিফাই সফল হবে
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const toEnglishDigits = (text) =>
   String(text || '').replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
 
-let eventsTableReady = false;
-async function ensureCardEventsTable() {
-  if (eventsTableReady) return;
+let supportTablesReady = false;
+async function ensureSupportTables() {
+  if (supportTablesReady) return;
   await db.query(`
     CREATE TABLE IF NOT EXISTS card_events (
       id         SERIAL PRIMARY KEY,
@@ -27,8 +28,30 @@ async function ensureCardEventsTable() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_card_events_code ON card_events(card_code);
+
+    CREATE TABLE IF NOT EXISTS scan_rounds (
+      id              SERIAL PRIMARY KEY,
+      round_number    INTEGER NOT NULL,
+      total_cards     INTEGER NOT NULL DEFAULT 0,
+      scanned_count   INTEGER NOT NULL DEFAULT 0,
+      unscanned_count INTEGER NOT NULL DEFAULT 0,
+      scanned_items   JSONB NOT NULL DEFAULT '[]'::jsonb,
+      reset_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_scan_rounds_round ON scan_rounds(round_number DESC);
+
+    INSERT INTO settings (key, value)
+    VALUES ('current_scan_round', '1')
+    ON CONFLICT (key) DO NOTHING;
   `);
-  eventsTableReady = true;
+  supportTablesReady = true;
+}
+
+async function getCurrentScanRound() {
+  await ensureSupportTables();
+  const res = await db.query(`SELECT value FROM settings WHERE key = 'current_scan_round' LIMIT 1`);
+  const parsed = res.rows[0] ? parseInt(res.rows[0].value, 10) : 1;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
 function normalizeFaceVector(rawVector) {
@@ -150,6 +173,7 @@ function toCard(row) {
   const roundedVec = decodedVec
     ? decodedVec.map((n) => Number(n.toFixed(6)))
     : null;
+  const isScanned = Boolean(row.scanned_at);
 
   return {
     id: row.client_id || String(row.id),
@@ -177,25 +201,34 @@ function toCard(row) {
     hasFace: Boolean(roundedVec),
     vectorLength: roundedVec ? roundedVec.length : 0,
     faceVector: roundedVec,
+    isScanned,
+    scanStatus: isScanned ? 'scanned' : 'unscanned',
     scannedAt: row.scanned_at,
+    scanCount: Number(row.scan_count || 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
 async function getScanSummaryCounts() {
+  const currentRound = await getCurrentScanRound();
   const res = await db.query(`
     SELECT
       COUNT(*)::int AS total,
       COUNT(scanned_at)::int AS scanned
     FROM cards
   `);
+  const total = res.rows[0] ? res.rows[0].total : 0;
+  const scanned = res.rows[0] ? res.rows[0].scanned : 0;
   return {
-    total: res.rows[0] ? res.rows[0].total : 0,
-    scanned: res.rows[0] ? res.rows[0].scanned : 0,
+    total,
+    scanned,
+    unscanned: Math.max(0, total - scanned),
+    currentRound,
   };
 }
 
+// GET /api/cards — তালিকা আনা (scanStatus = 'all' | 'scanned' | 'unscanned' ফিল্টারসহ)
 router.get('/', async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -203,14 +236,25 @@ router.get('/', async (req, res) => {
     const offset = (page - 1) * limit;
     const rawQ = str(req.query.q);
     const digitQ = toEnglishDigits(rawQ);
+    const scanStatus = str(req.query.scanStatus || req.query.status).toLowerCase();
 
-    let whereSql = '';
+    const conditions = [];
     const params = [];
 
     if (rawQ) {
       params.push(`%${digitQ}%`, `%${rawQ}%`);
-      whereSql = `WHERE nid ILIKE $1 OR unique_code ILIKE $1 OR phone ILIKE $1 OR name ILIKE $2`;
+      const idx1 = params.length - 1;
+      const idx2 = params.length;
+      conditions.push(`(nid ILIKE $${idx1} OR unique_code ILIKE $${idx1} OR phone ILIKE $${idx1} OR name ILIKE $${idx2})`);
     }
+
+    if (scanStatus === 'scanned') {
+      conditions.push(`scanned_at IS NOT NULL`);
+    } else if (scanStatus === 'unscanned' || scanStatus === 'pending' || scanStatus === 'normal') {
+      conditions.push(`scanned_at IS NULL`);
+    }
+
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const countRes = await db.query(`SELECT COUNT(*)::int AS total FROM cards ${whereSql}`, params);
     const total = countRes.rows[0] ? countRes.rows[0].total : 0;
@@ -224,11 +268,14 @@ router.get('/', async (req, res) => {
       listParams
     );
 
+    const summary = await getScanSummaryCounts();
+
     return res.json({
       items: listRes.rows.map(toCard),
       total,
       page,
       limit,
+      summary,
     });
   } catch (err) {
     console.error('GET /api/cards error:', err);
@@ -254,7 +301,6 @@ router.post('/', upload.single('photo'), async (req, res) => {
       return res.status(400).json({ error: 'এনআইডি নম্বর দিন।' });
     }
 
-    // এনআইডি নম্বর আগে থেকেই সার্ভারে থাকলে দ্বিতীয়বার গ্রহণ করা হবে না
     const nidRes = await db.query('SELECT unique_code FROM cards WHERE nid = $1 LIMIT 1', [cleanNid]);
     if (nidRes.rows.length > 0) {
       removePhoto(photoName);
@@ -449,6 +495,7 @@ router.get('/check-nid/:nid', async (req, res) => {
   }
 });
 
+// স্ক্যান অগ্রগতি: মোট, স্ক্যান হয়েছে, স্ক্যান হয়নি এবং বর্তমান দফা নম্বর
 router.get('/scans/summary', async (req, res) => {
   try {
     const summary = await getScanSummaryCounts();
@@ -459,10 +506,159 @@ router.get('/scans/summary', async (req, res) => {
   }
 });
 
+// কোন কার্ডগুলো স্ক্যান করা হয়েছে এবং কোনগুলো এখনো স্ক্যান করা হয়নি তার পূর্ণ তালিকা সার্ভার থেকে আনা
+router.get('/scans/lists', async (req, res) => {
+  try {
+    const summary = await getScanSummaryCounts();
+    const scannedRes = await db.query(`
+      SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at, scan_count
+      FROM cards
+      WHERE scanned_at IS NOT NULL
+      ORDER BY scanned_at DESC
+    `);
+    const unscannedRes = await db.query(`
+      SELECT unique_code, nid, name, phone, area_type, area_name, ward, created_at, scan_count
+      FROM cards
+      WHERE scanned_at IS NULL
+      ORDER BY created_at DESC, id DESC
+    `);
+
+    const scanned = scannedRes.rows.map((r) => ({
+      uniqueCode: r.unique_code,
+      nid: r.nid,
+      name: r.name,
+      phone: r.phone,
+      areaType: r.area_type || '',
+      areaName: r.area_name || '',
+      ward: r.ward || '',
+      isScanned: true,
+      scannedAt: r.scanned_at,
+      scanCount: Number(r.scan_count || 0),
+    }));
+
+    const unscanned = unscannedRes.rows.map((r) => ({
+      uniqueCode: r.unique_code,
+      nid: r.nid,
+      name: r.name,
+      phone: r.phone,
+      areaType: r.area_type || '',
+      areaName: r.area_name || '',
+      ward: r.ward || '',
+      isScanned: false,
+      scannedAt: null,
+      scanCount: Number(r.scan_count || 0),
+    }));
+
+    return res.json({
+      ok: true,
+      summary,
+      scanned,
+      unscanned,
+    });
+  } catch (err) {
+    console.error('GET /api/cards/scans/lists error:', err);
+    return res.status(500).json({ error: 'স্ক্যান তালিকা আনা যায়নি।' });
+  }
+});
+
+// রিসেট দেওয়ার পর আগের দফাগুলোর যেসব তথ্য সার্ভারে সংরক্ষিত আছে তা দেখার রুট
+router.get('/scans/rounds', async (req, res) => {
+  try {
+    await ensureSupportTables();
+    const currentRound = await getCurrentScanRound();
+    const result = await db.query(`
+      SELECT id, round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at
+      FROM scan_rounds
+      ORDER BY round_number DESC, id DESC
+      LIMIT 50
+    `);
+
+    const rounds = result.rows.map((r) => ({
+      id: r.id,
+      roundNumber: r.round_number,
+      totalCards: r.total_cards,
+      scannedCount: r.scanned_count,
+      unscannedCount: r.unscanned_count,
+      scannedItems: Array.isArray(r.scanned_items) ? r.scanned_items : [],
+      resetAt: r.reset_at,
+    }));
+
+    return res.json({
+      ok: true,
+      currentRound,
+      rounds,
+    });
+  } catch (err) {
+    console.error('GET /api/cards/scans/rounds error:', err);
+    return res.status(500).json({ error: 'আগের দফার তথ্য আনা যায়নি।' });
+  }
+});
+
+// নতুন দফা শুরু (রিসেট): আগের দফার স্ক্যানকৃত সব তথ্য সার্ভারে সংরক্ষণ করে সব কার্ড আবার স্বাভাবিক (unscanned) করা
 router.post('/scans/reset', async (req, res) => {
   try {
-    const result = await db.query('UPDATE cards SET scanned_at = NULL WHERE scanned_at IS NOT NULL');
-    return res.json({ ok: true, cleared: result.rowCount || 0 });
+    await ensureSupportTables();
+    const currentRound = await getCurrentScanRound();
+
+    // রিসেট করার আগে বর্তমানে স্ক্যানকৃত সব কার্ডের তথ্য সংগ্রহ করা
+    const scannedRows = (
+      await db.query(`
+        SELECT unique_code, nid, name, phone, area_type, area_name, ward, scanned_at
+        FROM cards
+        WHERE scanned_at IS NOT NULL
+        ORDER BY scanned_at ASC
+      `)
+    ).rows;
+
+    const totalRes = await db.query(`SELECT COUNT(*)::int AS total FROM cards`);
+    const totalCards = totalRes.rows[0] ? totalRes.rows[0].total : 0;
+    const scannedCount = scannedRows.length;
+    const unscannedCount = Math.max(0, totalCards - scannedCount);
+
+    const archivedItems = scannedRows.map((r) => ({
+      uniqueCode: r.unique_code,
+      nid: r.nid,
+      name: r.name,
+      phone: r.phone,
+      areaType: r.area_type || '',
+      areaName: r.area_name || '',
+      ward: r.ward || '',
+      scannedAt: r.scanned_at,
+    }));
+
+    const resetAt = new Date().toISOString();
+
+    // ১. আগের দফার তথ্য স্থায়ীভাবে scan_rounds টেবিলে সংরক্ষণ করা
+    const archiveRes = await db.query(
+      `INSERT INTO scan_rounds (round_number, total_cards, scanned_count, unscanned_count, scanned_items, reset_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       RETURNING id, round_number, total_cards, scanned_count, unscanned_count, reset_at`,
+      [currentRound, totalCards, scannedCount, unscannedCount, JSON.stringify(archivedItems), resetAt]
+    );
+
+    // ২. সব কার্ডকে আবার স্বাভাবিক (unscanned) অবস্থায় ফিরিয়ে আনা
+    const result = await db.query(
+      'UPDATE cards SET scanned_at = NULL, updated_at = $1 WHERE scanned_at IS NOT NULL',
+      [resetAt]
+    );
+
+    // ৩. দফা নম্বর ১ বাড়িয়ে সেটিংসে সেভ করা
+    const nextRound = currentRound + 1;
+    await db.query(
+      `INSERT INTO settings (key, value)
+       VALUES ('current_scan_round', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [String(nextRound)]
+    );
+
+    const summary = await getScanSummaryCounts();
+
+    return res.json({
+      ok: true,
+      cleared: result.rowCount || 0,
+      archivedRound: archiveRes.rows[0],
+      summary,
+    });
   } catch (err) {
     console.error('POST /api/cards/scans/reset error:', err);
     return res.status(500).json({ error: 'রিস্টার্ট করা যায়নি।' });
@@ -493,7 +689,7 @@ router.post('/face-search', upload.none(), async (req, res) => {
 
     const bestSimilarity = best ? best.similarityPercent : 0;
 
-    if (!best || bestSimilarity < 50) {
+    if (!best || bestSimilarity < 45) {
       return res.json({
         match: false,
         reason: 'not_registered',
@@ -503,27 +699,41 @@ router.post('/face-search', upload.none(), async (req, res) => {
       });
     }
 
-    if (bestSimilarity < 65) {
+    if (bestSimilarity < FACE_MATCH_THRESHOLD) {
       return res.json({
         match: false,
         reason: 'low_confidence',
         similarityPercent: bestSimilarity,
         totalVectors: validDecodedCount,
-        message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ৬৫% মিল প্রয়োজন)।`,
+        message: `মুখের মিল ${bestSimilarity}% পাওয়া গেছে (কমপক্ষে ${FACE_MATCH_THRESHOLD}% মিল প্রয়োজন)।`,
       });
     }
 
     const alreadyScanned = Boolean(best.row.scanned_at);
     if (!alreadyScanned) {
+      await ensureSupportTables();
       const scannedAt = new Date().toISOString();
-      await db.query('UPDATE cards SET scanned_at = $1 WHERE id = $2', [scannedAt, best.row.id]);
-      best.row.scanned_at = scannedAt;
+      const updated = await db.query(
+        `UPDATE cards
+         SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
+         WHERE id = $2
+         RETURNING *`,
+        [scannedAt, best.row.id]
+      );
+      best.row = updated.rows[0] || { ...best.row, scanned_at: scannedAt };
+      await db.query(
+        'INSERT INTO card_events (card_code, action) VALUES ($1, $2)',
+        [best.row.unique_code, 'face_scanned']
+      );
     }
+
+    const summary = await getScanSummaryCounts();
 
     return res.json({
       match: true,
       status: alreadyScanned ? 'duplicate' : 'success',
       card: toCard(best.row),
+      summary,
       similarityPercent: bestSimilarity,
       totalVectors: validDecodedCount,
       distance: best.distance,
@@ -563,7 +773,7 @@ router.get('/:code/photo', async (req, res) => {
 
 router.get('/:code/history', async (req, res) => {
   try {
-    await ensureCardEventsTable();
+    await ensureSupportTables();
     const code = toEnglishDigits(str(req.params.code));
     const result = await db.query(
       'SELECT id, action, created_at FROM card_events WHERE card_code = $1 ORDER BY created_at DESC LIMIT 50',
@@ -578,7 +788,7 @@ router.get('/:code/history', async (req, res) => {
 
 router.post('/:code/events', async (req, res) => {
   try {
-    await ensureCardEventsTable();
+    await ensureSupportTables();
     const code = toEnglishDigits(str(req.params.code));
     const action = str(req.body && req.body.action);
     if (!code || !action) {
@@ -594,6 +804,7 @@ router.post('/:code/events', async (req, res) => {
 
 router.post('/:code/scan', async (req, res) => {
   try {
+    await ensureSupportTables();
     const code = toEnglishDigits(str(req.params.code));
     const result = await db.query('SELECT * FROM cards WHERE unique_code = $1 LIMIT 1', [code]);
 
@@ -614,8 +825,15 @@ router.post('/:code/scan', async (req, res) => {
 
     const scannedAt = new Date().toISOString();
     const updated = await db.query(
-      'UPDATE cards SET scanned_at = $1, updated_at = $1 WHERE id = $2 RETURNING *',
+      `UPDATE cards
+       SET scanned_at = $1, scan_count = COALESCE(scan_count, 0) + 1, updated_at = $1
+       WHERE id = $2
+       RETURNING *`,
       [scannedAt, row.id]
+    );
+    await db.query(
+      'INSERT INTO card_events (card_code, action) VALUES ($1, $2)',
+      [code, 'qr_scanned']
     );
     const summary = await getScanSummaryCounts();
 
